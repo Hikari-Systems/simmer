@@ -34,7 +34,7 @@ jobs:
   # outlives it: containers are named per run and removed, and registry logins
   # go to an auth file under $RUNNER_TEMP, not to the runner user's home.
   check:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')['linux-any-heavy'] || 'ubuntu-latest' }}
     timeout-minutes: 25
 
     services:
@@ -146,16 +146,16 @@ jobs:
         run: cargo deny check
   build:
     needs: check
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')[matrix.runner] || (contains(matrix.runner, 'arm64') && 'ubuntu-24.04-arm' || 'ubuntu-latest') }}
     timeout-minutes: 40
     strategy:
       matrix:
         platform: [amd64, arm64]
         include:
           - platform: amd64
-            runner: blacksmith-2vcpu-ubuntu-2404
+            runner: linux-x64-build
           - platform: arm64
-            runner: blacksmith-2vcpu-ubuntu-2404-arm
+            runner: linux-arm64-build
     services:
       registry:
         image: registry:3.0
@@ -215,7 +215,7 @@ jobs:
             -t registry:5000/${{ env.REPO_NAME }}:${{ github.sha }}-${{ matrix.platform }} .
 
   merge-manifest:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')['linux-any-light'] || 'ubuntu-latest' }}
     timeout-minutes: 10
     needs: build
     services:
@@ -298,7 +298,7 @@ jobs:
   # D-096 records why a retired image is acceptable here and why the obvious
   # alternative, Babelfish, is not.
   check-mssql:
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')[matrix.runner] || (contains(matrix.runner, 'arm64') && 'ubuntu-24.04-arm' || 'ubuntu-latest') }}
     timeout-minutes: 30
 
     strategy:
@@ -309,10 +309,10 @@ jobs:
         platform: [amd64, arm64]
         include:
           - platform: amd64
-            runner: blacksmith-2vcpu-ubuntu-2404
+            runner: linux-x64-build
             db_image: mcr.microsoft.com/mssql/server:2022-latest
           - platform: arm64
-            runner: blacksmith-2vcpu-ubuntu-2404-arm
+            runner: linux-arm64-build
             db_image: mcr.microsoft.com/azure-sql-edge:latest
 
     env:
@@ -416,16 +416,16 @@ jobs:
   # making when native runners exist.
   build-mssql:
     needs: check-mssql
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')[matrix.runner] || (contains(matrix.runner, 'arm64') && 'ubuntu-24.04-arm' || 'ubuntu-latest') }}
     timeout-minutes: 40
     strategy:
       matrix:
         platform: [amd64, arm64]
         include:
           - platform: amd64
-            runner: blacksmith-2vcpu-ubuntu-2404
+            runner: linux-x64-build
           - platform: arm64
-            runner: blacksmith-2vcpu-ubuntu-2404-arm
+            runner: linux-arm64-build
     services:
       registry:
         image: registry:3.0
@@ -470,7 +470,7 @@ jobs:
   # fail independently: a broken SQL Server build must not stop the Postgres
   # image publishing, which is what almost every deployment runs.
   merge-manifest-mssql:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')['linux-any-light'] || 'ubuntu-latest' }}
     timeout-minutes: 10
     needs: build-mssql
     services:

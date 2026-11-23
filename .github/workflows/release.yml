@@ -34,7 +34,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')['linux-any-long'] || 'ubuntu-latest' }}
     # Most of this is the wait for build.yml below, when the tag was pushed
     # together with the commit it names.
     timeout-minutes: 75
