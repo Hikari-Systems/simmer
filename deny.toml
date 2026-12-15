@@ -47,6 +47,13 @@ multiple-versions = "allow"
 [advisories]
 version = 2
 yanked = "deny"
+# RUSTSEC-2026-0543: `chrono` is unmaintained (no vulnerability; jiff and time are the
+# suggested replacements). It is everywhere here: every timestamp is
+# `DateTime<Utc>` (the house storage pattern), and `sqlx` itself depends on it
+# through its `chrono` feature. Replacing it is a migration across the crate and
+# its storage layer, not a lockfile bump, so it is ignored until that is done
+# deliberately. Revisit if an actual vulnerability is published against it.
+#
 # RUSTSEC-2024-0449: `unsafe-libyaml` is unmaintained, and it is how `serde_yaml_ng`
 # parses the config (DECISIONS.md D-004). Not a vulnerability: the config is a
 # trusted, operator-supplied file read once at startup, never message data.
@@ -55,6 +62,7 @@ yanked = "deny"
 # real advisory against the crate.
 ignore = [
     { id = "RUSTSEC-2024-0449", reason = "unmaintained, not vulnerable; the config parser only reads the operator's own file at startup (D-004)" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, not vulnerable; it is the house DateTime<Utc> type and sqlx's own time dependency, so leaving it means replacing sqlx's chrono feature too" },
 ]
 
 [sources]
