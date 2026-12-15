@@ -277,20 +277,22 @@ Confirmed 2026-12-15. Finished the same day.
 - [ ] CLAUDE.md: key files, plus the new "bite" (a reload is §10.4's drain followed by a fresh generation)
 - [ ] a docs/STATE.md entry
 
-### Phase 5 — simmer-mcp (new repo) — todo
-- [ ] the repo scaffold in the house archetype; config; the Dockerfile with the archunit gate
-- [ ] the OIDC middleware: the audience URL, the email claim or userinfo, the two lists, scopes, 401/403 semantics, protected-resource metadata
-- [ ] clients/simmer.rs: one call per endpoint; the reload-and-poll helper
-- [ ] the 27 tools, tools/list filtered by permission, the resource, the instructions
-- [ ] tests: architecture plus a mutation run; scope and access against a test issuer; tool integration against the compose stack
-- [ ] a manual Claude Code session
+### Phase 5 — simmer-mcp (new repo, `~/git/hs/simmer-mcp`) — **built, awaiting review** (confirmed 2026-12-15)
+- [x] the repo scaffold in the house archetype; config; the Dockerfile with the archunit gate
+- [x] the OIDC middleware: hs-utils' resource server (JWKS, `aud` = the canonical URL, PRM), then simmer-mcp's gate: the two lists x the two scopes, 401/403/`insufficient_scope` (M-001, M-002)
+- [x] clients/simmer.rs: every endpoint; `X-Simmer-Comment: by:<email>` on each call; the restart poll (M-005)
+- [x] 23 tools (the plan's 27 less the routing shortcuts other than the schedule, which `simmer_patch_config` covers by name addressing, plus `simmer_whoami`); tools/list filtered by permission; the instructions. No MCP resource: `simmer_get_config` serves the same purpose.
+- [x] tests: 17 unit; 29 architecture guards, each family mutation-checked; 10 e2e against the compose stack (access, and mail redirected and measured)
+- [ ] a manual Claude Code session (DCR through hs-login-controller is not exercised by the tests)
 
-- [ ] **Requested 2026-12-15:** a `docker-compose.yml` in simmer-mcp for observing runtime changes:
-  - simmer, with its config in a writable volume;
-  - one Mailpit per route (warming and overflow);
-  - an OTel collector and Jaeger;
-  - the MCP server.
-  The point is to change behaviour through the MCP tools and measure mail being redirected: Mailpit's message counts per instance, D-121's config events and the relay spans in Jaeger. To be planned at the start of phase 5.
+- [x] **Requested 2026-12-15:** the observation stack, `docker-compose.yml` in simmer-mcp:
+  - simmer, built from this repo, with its config in a writable volume;
+  - Mailpit warming and Mailpit overflow;
+  - an OTel collector feeding Jaeger;
+  - simmer-mcp behind Caddy;
+  - login through Kratos (email and password only), Hydra and hs-login-controller, with the login page served by simmer-mcp (M-003).
+
+  The e2e suite measures redirection in the Mailpit counts and finds each reload in Jaeger by its `config.sha256`.
 
 ## 8. SPEC.md wording — approved and applied 2026-12-15
 
@@ -504,3 +506,21 @@ Newest last. One entry per sitting: what landed, the commit, what was verified, 
   - CLAUDE.md's amendment list now includes 2026-12-15.
   - Committed with D-120 and D-121.
   - **Next:** phase 5, simmer-mcp, including the requested compose stack. It starts with a plan and Rick's confirmation.
+- **2026-12-15** — **Phase 5 built** in `~/git/hs/simmer-mcp` (uncommitted, not pushed).
+  - **Simmer changes made for it:**
+    - D-121's events are also spans (3e87345);
+    - the §9.3 mutations record `X-Simmer-Comment` (370cd1e).
+  - **Login stack:** Kratos (email and password only), Hydra and hs-login-controller, with the login page in simmer-mcp, as Rick suggested.
+  - **E2E suite, 10 of 10 passing.** Against the compose stack it covers:
+    - 401 with resource metadata;
+    - outsider 403;
+    - a read-only user without write tools;
+    - step-up for a read token;
+    - pause and resume, then allowance, each redirecting measured mail;
+    - patch, reload and restore-previous, rerouting mail, with the reload span found in Jaeger;
+    - an invalid patch changing nothing;
+    - a literal secret refused without being echoed.
+  - **Still open:**
+    - a manual Claude Code session through DCR;
+    - hs-login-controller's own OTel export.
+  - **Next:** Rick's review, then commit the new repo.
