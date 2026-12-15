@@ -105,7 +105,9 @@ from its side; lower `idle_ttl`.
 
 Every change is persisted in the database, so it applies to every instance and
 survives a restart. Each is logged at `INFO` with the acting token's name, what
-it changed, and the value it replaced. Each response also lists any chains the
+it changed, and the value it replaced, plus the request's `X-Simmer-Comment`
+header when it has one. A client acting for a person behind a shared token,
+such as simmer-mcp, names the person there. Each response also lists any chains the
 change has just left with no eligible route, because a pause can mean every
 message on a chain gets `451`.
 

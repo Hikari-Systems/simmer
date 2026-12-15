@@ -57,6 +57,27 @@ fn control(state: &AdminState) -> Result<&ReloadControl, ApiError> {
     })
 }
 
+/// [`comment`] as an extractor, for the §9.3 audit lines: a client acting for a
+/// person behind a shared token (simmer-mcp) names that person here.
+pub struct Comment(pub Option<String>);
+
+impl Comment {
+    pub fn as_str(&self) -> &str {
+        self.0.as_deref().unwrap_or("")
+    }
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Comment {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Comment(comment(&parts.headers)))
+    }
+}
+
 pub(crate) fn comment(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-simmer-comment")
