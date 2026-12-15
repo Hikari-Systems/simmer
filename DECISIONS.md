@@ -5976,6 +5976,12 @@ anything older. So a reload of an unchanged file is `false`, a rollback is
 `false` (the previous configuration is the one running again), and a refused
 reload is `false` (nothing restarted).
 
+**Each event also sits in a short span of the same name with the same
+attributes.** Jaeger stores traces and no logs, and a reload you can't find in
+the trace UI is no help to someone watching mail move. The span lasts only as
+long as the event. Drain and start times are in `config.reload.drain_ms`; they
+are not span durations.
+
 **Two metrics** for dashboards that want a number:
 - `simmer_config_generation`, a gauge;
 - `simmer_config_reloads_total{outcome,changed}`, bounded at six series.

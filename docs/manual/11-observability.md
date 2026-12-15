@@ -225,6 +225,10 @@ contents:
 | `simmer.config.loaded` | At startup, and each time a configuration starts after a reload | `config.source` (`startup`, `reload` or `rollback`), `config.generation`, `config.sha256`, `config.path`; after startup also `config.previous_sha256` and `config.changed` |
 | `simmer.config.reload` | Each reload request, once it has an outcome | `config.reload.outcome`, `config.reload.requested_by` (the admin token's name, or `SIGHUP`), `config.generation`, `config.sha256` (what is running now), `config.previous_sha256`, `config.changed`; for `applied`, `config.reload.drain_ms`; for `failed_rolled_back`, `config.reload.error`; for `rejected`, `config.candidate_sha256` and `config.reload.violations` (a count) |
 
+Each is also a short span of the same name with the same attributes, so a trace
+backend that stores no logs, such as Jaeger, shows every load and reload. Search
+for `config.changed=true`.
+
 `config.changed` compares the file's hash with the one before it. Reloading an
 unchanged file, a refused reload and a rollback all say `false`. The hash is
 over the file as written, `${VAR}` references and all. A reload cannot change

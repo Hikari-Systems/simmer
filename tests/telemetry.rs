@@ -697,6 +697,40 @@ async fn every_configuration_load_and_reload_is_an_event_naming_its_hash() {
     assert_eq!(rejected["config.sha256"], sha2, "what is still running");
     assert_eq!(rejected["config.candidate_sha256"], sha("not: [valid"));
 
+    // The same, as spans, for a trace backend (Jaeger) that stores no logs.
+    let spans = exported().spans.get_finished_spans().expect("spans");
+    let reload_spans: Vec<_> = spans
+        .iter()
+        .filter(|s| s.name == "simmer.config.reload")
+        .filter(|s| {
+            [&sha1, &sha2]
+                .iter()
+                .any(|h| attr_str(s, "config.sha256").as_deref() == Some(h.as_str()))
+        })
+        .map(|s| {
+            (
+                attr_str(s, "config.reload.outcome").unwrap(),
+                attr(s, "config.changed").map(|v| v.as_str().into_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reload_spans,
+        vec![
+            ("applied".into(), Some("false".into())),
+            ("applied".into(), Some("true".into())),
+            ("rejected".into(), Some("false".into())),
+        ]
+    );
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|s| s.name == "simmer.config.loaded")
+            .filter(|s| attr_str(s, "config.sha256").as_deref() == Some(sha2.as_str()))
+            .count(),
+        1
+    );
+
     // The hash, never the file: nothing exported carries the configuration.
     for a in loaded.iter().chain(&reloads) {
         let text = format!("{a:?}");

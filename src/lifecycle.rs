@@ -323,6 +323,16 @@ impl ReloadControl {
                     .map(|b| sha256_hex(&b))
                     .unwrap_or_default();
                 crate::metrics::config_reload(Outcome::Rejected.as_str(), false);
+                let span = tracing::info_span!(
+                    "simmer.config.reload",
+                    config.reload.outcome = Outcome::Rejected.as_str(),
+                    config.reload.requested_by = requested_by,
+                    config.candidate_sha256 = %candidate_sha,
+                    config.generation = shared.public.generation,
+                    config.sha256 = shared.public.loaded_sha256.as_deref().unwrap_or(""),
+                    config.changed = false,
+                );
+                let _entered = span.enter();
                 warn!(
                     event = "simmer.config.reload",
                     config.reload.outcome = Outcome::Rejected.as_str(),
@@ -489,6 +499,17 @@ pub async fn run(process: Process, mut requests: Requests, first: Loaded) -> any
         let previous_sha = running_sha.replace(current.sha256.clone());
         let changed = previous_sha.as_deref().is_some_and(|p| p != current.sha256);
         crate::metrics::config_generation(number);
+        // D-121 — the same facts as a span, so a trace backend (Jaeger) shows
+        // every load and reload; the events below sit inside it as span events.
+        let loaded_span = tracing::info_span!(
+            "simmer.config.loaded",
+            config.source = if previous_sha.is_none() { "startup" } else if rolled_back { "rollback" } else { "reload" },
+            config.generation = number,
+            config.sha256 = %current.sha256,
+            config.previous_sha256 = previous_sha.as_deref().unwrap_or(""),
+            config.changed = changed,
+        );
+        let entered = loaded_span.enter();
         match &previous_sha {
             None => info!(
                 event = "simmer.config.loaded",
@@ -509,8 +530,20 @@ pub async fn run(process: Process, mut requests: Requests, first: Loaded) -> any
                 "configuration loaded"
             ),
         }
+        drop(entered);
         if let Some(o) = outcome.as_mut() {
             o.generation = Some(number);
+            let reload_span = tracing::info_span!(
+                "simmer.config.reload",
+                config.reload.outcome = o.outcome.as_str(),
+                config.reload.requested_by = %o.requested_by,
+                config.reload.drain_ms = o.drain_ms,
+                config.generation = number,
+                config.sha256 = %current.sha256,
+                config.previous_sha256 = previous_sha.as_deref().unwrap_or(""),
+                config.changed = changed,
+            );
+            let _entered = reload_span.enter();
             crate::metrics::config_reload(o.outcome.as_str(), changed);
             info!(
                 event = "simmer.config.reload",
