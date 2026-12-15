@@ -278,6 +278,13 @@ impl ReloadControl {
         self.lock().public.clone()
     }
 
+    /// The text of the configuration the running generation was built from —
+    /// what a candidate's warnings and process-scope changes are measured
+    /// against, which may differ from the file if it was edited since.
+    pub fn running_text(&self) -> Option<Arc<str>> {
+        self.lock().running_text.clone()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
         // A panic while holding this lock leaves plain data behind; the state is
         // still the best answer available, so a poisoned lock is not fatal.

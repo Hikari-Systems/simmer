@@ -12,6 +12,7 @@
 
 pub mod duration;
 pub mod interpolate;
+pub mod patch;
 pub mod reload;
 pub mod secrets;
 pub mod validate;
@@ -651,6 +652,12 @@ pub struct Admin {
     /// meant it. Read it through [`Admin::metrics`].
     #[serde(default)]
     pub metrics: Option<Metrics>,
+    /// D-119 — whether `PUT`/`PATCH /config` and `POST /config/restore-previous`
+    /// may rewrite the configuration file. Off by default: an instance whose
+    /// file is baked into a read-only image can still be read and reloaded, and
+    /// nothing can write to it through the API.
+    #[serde(default)]
+    pub config_writable: bool,
 }
 
 /// D-093's `admin.metrics`: `true`, `false`, or

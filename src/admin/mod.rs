@@ -29,6 +29,7 @@
 
 pub mod auth;
 pub mod config_api;
+pub mod config_write;
 pub mod dryrun;
 pub mod error;
 pub mod mutate;
@@ -121,7 +122,17 @@ pub fn router(state: AdminState) -> Router {
         )
         .route("/quota/reset", post(mutate::reset))
         // -- D-119: the configuration file and its reload --------------
-        .route("/config", get(config_api::get_config))
+        .route(
+            "/config",
+            get(config_api::get_config)
+                .put(config_write::put)
+                .patch(config_write::patch),
+        )
+        .route("/config/validate", post(config_write::validate))
+        .route(
+            "/config/restore-previous",
+            post(config_write::restore_previous),
+        )
         .route("/reload", post(config_api::reload))
         // -- D-099: the pre-ramp paths, gone rather than aliased ---------
         .route("/routes", any(gone))

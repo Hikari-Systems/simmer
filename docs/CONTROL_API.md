@@ -75,7 +75,7 @@ Each of these was asked and answered on 2026-12-15. Do not reopen them without a
 
 **The loop:**
 
-\`\`\`
+```
 config = load(path)?                    // first start: a failure exits non-zero, as now
 previous_good = None
 loop {
@@ -89,7 +89,7 @@ loop {
     Reload(candidate, who) => { gen.drain().await; previous_good = Some(config); config = candidate }
   }
 }
-\`\`\`
+```
 
 Rules:
 - **A candidate is validated before anything drains.** SIGHUP validates in the loop, and the HTTP handler validates before it answers. An invalid candidate is recorded as rejected, and the current generation keeps running.
@@ -154,13 +154,13 @@ Rules:
 
 **Configuration:**
 
-\`\`\`json
+```json
 {
   "simmer": { "url": "http://simmer:8080", "token": "[SECRET]:simmer-mcp-token" },
   "oidc":   { "issuer": "https://auth.example.com/", "audience": "https://simmer-mcp.example.com/mcp" },
   "access": { "readWriteEmails": ["..."], "readOnlyEmails": ["..."] }
 }
-\`\`\`
+```
 
 **Access**, in main.rs middleware, in front of every request:
 - **401** with WWW-Authenticate carrying resource_metadata, for a missing, invalid or expired token, or one without oidc.audience in aud.
@@ -198,7 +198,7 @@ Rules:
 
 ## 5. How to verify (each phase)
 
-\`\`\`sh
+```sh
 docker compose up -d simmer-db
 export DATABASE_URL=postgres://simmer:simmer@127.0.0.1:5433/simmer
 cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check && cargo deny check
@@ -207,7 +207,7 @@ export MSSQL_URL='server=tcp:127.0.0.1,1434;user id=sa;password=Simmer-dev-1!;Tr
 cargo test --no-default-features --features mssql
 cargo clippy --all-targets --no-default-features --features mssql -- -D warnings
 docker compose up -d --build
-\`\`\`
+```
 
 From phase 3 on, also run the §12.3 acceptance suite. Its invocation is in CLAUDE.md; every compose command needs SIMMER_WARMUP_STARTED.
 
@@ -250,14 +250,25 @@ Confirmed 2026-12-15. Finished the same day.
 - [—] **Dropped:** extending D-055's no-"@" test to /config. The file legitimately carries operator-written addresses (identity.envelope_from, sender rules). The rule is about **recipients**, and /config carries none.
 - [—] **Not tested over HTTP:** the 409 reload_in_progress answer. The window between the 202 and the listener closing is too short to hit reliably. The state machine behind it is tested directly (reload.rs, a_second_request_while_one_is_pending_is_refused_as_busy).
 
-### Phase 3 — endpoints: writes, warnings and deployment — todo
-- [ ] admin.config_writable in the schema; its §4.2 rule; the manual examples
-- [ ] POST /config/validate, PUT, PATCH (JSON Pointer and name=), restore-previous
-- [ ] If-Match handling (428 and 412), the atomic write, <path>.prev
-- [ ] warnings: D-026, D-057, removals and renames, admin.listen, process scope
-- [ ] the writable config directory volume in docker-compose.yml
-- [ ] tests for every status code and for the .prev round trip
-- [ ] the §12.3 acceptance suite
+### Phase 3 — endpoints: writes, warnings and deployment — **done** (awaiting commit)
+- [x] admin.config_writable (default false). It needs no §4.2 rule of its own: it is a bool. The manual example goes in with phase 4's chapter.
+- [x] src/config/patch.rs: set, remove and append. JSON Pointer with ~0 and ~1, plus a `key=value` segment to pick a list entry by name. It refuses an ambiguous name and returns the first failing operation, giving its index and the reason.
+- [x] src/admin/config_write.rs: POST /config/validate (YAML body, or JSON {ops}), PUT /config, PATCH /config, POST /config/restore-previous
+- [x] Order of checks: 405 if not writable → 428 or 412 (If-Match, quoted or weak) → 400 for a literal secret → 422 for an invalid file → 409 if a reload is in progress → atomic write (temp file, fsync, permissions copied, then rename and a directory fsync) with <file>.prev → 202. With ?reload=false the answer is 200 and reload_required.
+- [x] **The diff is withheld when either side holds a literal secret** (`diff: null`, `diff_withheld: true`). The first version echoed the refused value in a `+` line, and the test caught it. The current file is checked too, so a `-` line can't return what GET /config refuses to serve. A mutation check confirmed the test detects it.
+- [x] Warnings (structural_warnings, a pure function, unit-tested):
+  - a route's warmup changed (D-026);
+  - a ramp group's schedule, advance or started changed;
+  - a ramp, route or ramp group added or removed (a rename shows as both);
+  - admin.listen changed;
+  - process scope changed.
+  - D-057 for a candidate is checked with mutate::exhaustion_for, now parameterised over the store. Only **new** empty chains are reported, not those the running config already has.
+- [x] test/compose/writable.yml overlay. config-init seeds a named volume once, from the image's simmer.yaml with config_writable added, then chowns it to 1000. SIMMER_CONFIG points into the volume. An overlay rather than the base file, because the root filesystem is read-only and the rename needs a writable *directory*.
+- [x] Tests:
+  - tests/control_write.rs, 11 tests: 401, 405, 428, 412, 400 without echo, 422 with every violation, 202 with the file byte for byte and .prev, reload=false, a PATCH by name reaching the wire, the restore round trip, validate (diff, warnings, process scope, invalid), and a D-057 warning for a rename onto a paused name;
+  - 7 patch unit tests and 4 config_write unit tests.
+- [x] The §12.3 acceptance suite: 5 passed.
+- **Found, not fixed (for Rick):** PATCH re-serialises the document, so it loses every comment. On the shipped simmer.yaml the first PATCH takes it from 455 lines to 205. The response says `comments_lost: true` and the diff shows it, but the cost is real.
 
 ### Phase 4 — documentation and the spec amendment — todo
 - [ ] D-119 in DECISIONS.md
@@ -323,3 +334,14 @@ Newest last. One entry per sitting: what landed, the commit, what was verified, 
       - POST /reload with X-Simmer-Comment gives 202 "restart initiated".
       - GET /config?format=json then shows generation 2, outcome applied, requested_by default and drain_ms 0, and the container stays healthy.
   - **Next:** phase 3, which starts with a short plan and Rick's confirmation.
+- **2026-12-15** — **Phase 3 done**, not yet committed.
+  - **Verified:**
+    - **Postgres:** 1590 passed, 0 failed. **SQL Server:** 1368 passed, 0 failed.
+    - clippy, fmt and deny are clean on both builds.
+    - The §12.3 acceptance suite: 5 passed.
+  - **Compose with the writable overlay:**
+    - validate, then PATCH /server/hostname, gave 202 and generation 2 applied;
+    - restore-previous gave 202 and generation 3 applied, with the file back to the original sha;
+    - both writes logged "configuration file written (D-119)" with the actor, action, comment and from/to sha.
+  - The local stack was put back to plain afterwards. The simmer_config volume is left in place; remove it with `docker volume rm simmer_config`.
+  - **Dependency:** similar 3.3.0 (Apache-2.0, with no dependencies of its own), recorded in LICENSES.md §11.

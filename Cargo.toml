@@ -347,6 +347,10 @@ opentelemetry-appender-tracing = "0.33"
 # `HeaderName`/`HeaderValue`, by the same types tonic will hand them to, so
 # validation and the exporter cannot disagree. Already in the graph via axum.
 http = "1"
+# D-119 — the unified diff `POST /config/validate`, `PUT` and `PATCH /config`
+# return. `Apache-2.0`, no dependencies of its own; only the `text` feature
+# (line diffs and the unified format), not `inline`, `bytes` or `serde`.
+similar = { version = "3.3.0", default-features = false, features = ["text"] }
 
 [profile.release]
 strip = true

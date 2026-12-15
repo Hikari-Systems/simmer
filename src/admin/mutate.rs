@@ -506,15 +506,23 @@ pub async fn exhaustion_warnings(
     state: &AdminState,
     ramp: &Ramp,
 ) -> Result<Vec<String>, QuotaError> {
+    exhaustion_for(state.store().as_ref(), ramp).await
+}
+
+/// [`exhaustion_warnings`] for any ramp against any store — D-119 asks it of a
+/// *candidate* configuration's ramps, before anything is written.
+pub async fn exhaustion_for(
+    store: &dyn crate::quota::QuotaStore,
+    ramp: &Ramp,
+) -> Result<Vec<String>, QuotaError> {
     // D-057 within one ramp (D-099): a ramp's routes can only empty its own
     // chains, so only its own chains are checked.
     let now = Utc::now();
-    let states = state.store().route_states(&ramp.name).await?;
-    let usage = state
-        .store()
+    let states = store.route_states(&ramp.name).await?;
+    let usage = store
         .usage_many(&ramp.name, &super::keys_for(ramp, now))
         .await?;
-    let advance = super::advance_rows_for(state.store().as_ref(), ramp, None, now).await?;
+    let advance = super::advance_rows_for(store, ramp, None, now).await?;
 
     let mut out = Vec::new();
 
