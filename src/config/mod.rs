@@ -12,6 +12,7 @@
 
 pub mod duration;
 pub mod interpolate;
+pub mod reload;
 pub mod validate;
 
 use std::collections::BTreeMap;

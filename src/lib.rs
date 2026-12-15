@@ -19,6 +19,7 @@ pub mod downstream;
 pub mod frequency;
 pub mod hash_password;
 pub mod healthcheck;
+pub mod lifecycle;
 pub mod link_proxy;
 pub mod logging;
 pub mod metrics;
