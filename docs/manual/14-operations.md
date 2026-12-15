@@ -10,7 +10,7 @@
 | User | UID 1000, not root |
 | Entry point | `/app/server` |
 | Ports | none published by default |
-| Health check | `/app/server healthcheck`, which checks the admin port answers but not the database, so a database outage does not cause a restart loop |
+| Health check | `/app/server healthcheck`, which reads a heartbeat file the server writes every 5 seconds. It needs no port and does not check the database, so a database outage does not cause a restart loop. See [Health checks](#health-checks) |
 
 Subcommands, given as the first argument:
 
@@ -18,7 +18,7 @@ Subcommands, given as the first argument:
 |---|---|
 | *(none)* | Run Simmer |
 | `hash-password` | Read a password on standard input and print its argon2id hash |
-| `healthcheck` | Exit 0 if the admin port answers |
+| `healthcheck` | Exit 0 if the server's heartbeat is fresh. `healthcheck deps` asks the admin port's `/healthcheck?deps=true` instead |
 | `replay` | Send captured mail again ([Capture and replay](13-capture.md)). Delivers mail |
 
 The image contains `/app/simmer.yaml`, which is the repository's development
@@ -117,6 +117,75 @@ On `SIGTERM` (what `docker stop` sends) or Ctrl-C, Simmer:
 `docker stop` waits 10 seconds by default before killing the process. Give it
 longer, such as `docker stop -t 40` or `stop_grace_period: 40s` in Compose, so
 messages in progress are not cut off.
+
+## Health checks
+
+The image's `HEALTHCHECK` runs `/app/server healthcheck`. Simmer writes a small
+heartbeat file every 5 seconds, `/tmp/simmer.health` by default, and the check
+passes when:
+
+- the last heartbeat is less than 30 seconds old, and
+- Simmer is running, or has been starting or reloading for less than 2 minutes.
+
+It uses no port, so it works with the admin port off, and it stays healthy
+through a reload, when every port is briefly closed. When it fails it says why,
+which `docker inspect` shows under the container's health log.
+
+`/tmp` is a tmpfs in the Compose file, which keeps the file off the disk and
+writable in a read-only container. If `/tmp` is not writable where you run
+Simmer, set `SIMMER_HEALTH_FILE` to a path that is, for the server and the
+check alike — they read the same environment.
+
+`/app/server healthcheck deps` asks the admin port's `/healthcheck?deps=true`
+instead, which also checks the database. It needs `admin.listen`. Do not use it
+as the container's health check: Docker restarts unhealthy containers, and a
+restart does not fix a database outage.
+
+## Reloading the configuration
+
+`POST /reload`, a write through the API, or `docker kill -s HUP` reloads the
+configuration file without stopping the process: Simmer checks the file, runs the
+four steps above **without exiting**, and starts again from the file. See
+[The admin API](12-admin-api.md#the-configuration).
+
+From outside, a reload looks like a very short restart:
+
+- **Every port refuses connections** until the new configuration is running —
+  SMTP, the link proxy and the admin API. Applications' SMTP clients see a
+  refused connection and retry; nothing is answered with a permanent error.
+- With nothing in flight it takes milliseconds. A session still open holds it for
+  up to the 30-second grace period.
+- The container's health check stays healthy: the heartbeat keeps being written
+  while Simmer drains and starts again. A reload still not finished after 2
+  minutes fails it.
+- A load balancer that probes `/health` on the admin port sees it go away for
+  the length of the reload.
+- A reload cannot change `logging`, `telemetry`, `admin.metrics`, or the value
+  of any `${VAR}`. Those still need a container restart.
+- If the new configuration cannot start, the previous one is started again and
+  the reload reports `failed_rolled_back`.
+
+### Changing the configuration through the API
+
+The image's root filesystem is read-only, and Simmer writes the configuration by
+renaming a new file over the old one, so the *directory* holding it must be
+writable. The repository's `test/compose/writable.yml` shows one way: a named
+volume at `/app/config`, seeded once from the image's file with
+`config_writable: true` added and owned by UID 1000, and `SIMMER_CONFIG` pointing
+into it.
+
+```sh
+docker compose -f docker-compose.yml -f test/compose/writable.yml up -d
+```
+
+After the first start the volume holds whatever the API last wrote, plus the
+version before it as `simmer.yaml.prev`. `docker volume rm simmer_config` goes
+back to the image's file. The volume holds no secret values, because the API
+refuses to write one.
+
+With several instances, each reloads its own file. Keeping their files the same
+is the job of whatever writes them; compare `file_sha256` and `loaded_sha256`
+from each instance's `GET /config?format=json` to check.
 
 ## Upgrading
 

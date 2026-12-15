@@ -20,7 +20,7 @@
 
 use std::sync::OnceLock;
 
-use metrics::counter;
+use metrics::{counter, gauge};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 
 /// When the recorder was installed, as Unix seconds — `process_start_time_seconds`
@@ -212,6 +212,16 @@ fn describe() {
         "Messages refused because the authenticated user's grants do not cover the \
          sender (D-071), by stage: mail_from or from_header. ALERT ON THIS: it is a \
          misconfigured application or somebody else's credentials"
+    );
+    describe_gauge!(
+        "simmer_config_generation",
+        "The configuration generation running: 1 at startup, +1 per reload, including a \
+         rollback (D-119). Which file it came from is in the simmer.config.loaded event"
+    );
+    describe_counter!(
+        "simmer_config_reloads_total",
+        "Reload requests by outcome (applied, rejected, failed_rolled_back) and whether the \
+         running configuration's file hash changed (D-119, D-121)"
     );
     describe_gauge!(
         "simmer_quota_allowance",
@@ -617,6 +627,22 @@ pub fn downstream_config_error(ramp: &str, route: &str, downstream: &str, stage:
 /// being duplicated by client retries, or lost.
 pub fn ambiguous_delivery() {
     counter!("simmer_ambiguous_delivery_total").increment(1);
+}
+
+/// D-119 `simmer_config_generation` — set when a generation starts.
+pub fn config_generation(generation: u64) {
+    #[allow(clippy::cast_precision_loss)] // a generation count never nears 2^53
+    gauge!("simmer_config_generation").set(generation as f64);
+}
+
+/// D-121 `simmer_config_reloads_total{outcome,changed}`.
+pub fn config_reload(outcome: &'static str, changed: bool) {
+    counter!(
+        "simmer_config_reloads_total",
+        "outcome" => outcome,
+        "changed" => if changed { "true" } else { "false" },
+    )
+    .increment(1);
 }
 
 /// D-113 `simmer_no_overflow_total{ramp,outcome}` — a message found no eligible

@@ -130,6 +130,16 @@ pub enum Phase {
     Draining,
 }
 
+impl Phase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Phase::Starting => "starting",
+            Phase::Running => "running",
+            Phase::Draining => "draining",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -173,7 +183,8 @@ pub struct ReloadOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Addrs {
     pub smtp: Vec<SocketAddr>,
-    pub admin: SocketAddr,
+    /// `None` when `admin.listen` is not set (D-120).
+    pub admin: Option<SocketAddr>,
     pub link_proxy: Option<SocketAddr>,
 }
 
@@ -197,8 +208,9 @@ pub struct ReloadState {
 pub struct Accepted {
     pub generation: u64,
     pub file_sha256: String,
-    /// Where the admin API will answer once the new generation is up.
-    pub admin_listen: String,
+    /// Where the admin API will answer once the new generation is up; `None`
+    /// if it will have no admin port (D-120).
+    pub admin_listen: Option<String>,
     pub process_restart_required: Vec<String>,
 }
 
@@ -305,6 +317,23 @@ impl ReloadControl {
             Ok(c) => c,
             Err(e) => {
                 let list = violations(&e);
+                // D-121 — a refused reload is an event too: nothing restarted, so
+                // nothing changed, and the hash says which file was refused.
+                let candidate_sha = std::fs::read(&self.inner.path)
+                    .map(|b| sha256_hex(&b))
+                    .unwrap_or_default();
+                crate::metrics::config_reload(Outcome::Rejected.as_str(), false);
+                warn!(
+                    event = "simmer.config.reload",
+                    config.reload.outcome = Outcome::Rejected.as_str(),
+                    config.reload.requested_by = requested_by,
+                    config.reload.violations = list.len(),
+                    config.candidate_sha256 = %candidate_sha,
+                    config.generation = shared.public.generation,
+                    config.sha256 = shared.public.loaded_sha256.as_deref().unwrap_or(""),
+                    config.changed = false,
+                    "reload refused: the configuration file is invalid (D-119)"
+                );
                 shared.public.reload = Some(ReloadOutcome {
                     generation: None,
                     requested_by: requested_by.to_string(),
@@ -405,6 +434,9 @@ pub struct Process {
     /// D-111 — the OTLP gauge interval, when the export is on.
     pub gauge_interval: Option<Duration>,
     pub open_store: OpenStore,
+    /// D-120 — where the heartbeat the container's health probe reads is
+    /// written. `None` writes none.
+    pub health_file: Option<std::path::PathBuf>,
 }
 
 /// Run generations until a stop. `first` is the configuration the process
@@ -413,11 +445,19 @@ pub struct Process {
 /// rollback itself cannot start.
 pub async fn run(process: Process, mut requests: Requests, first: Loaded) -> anyhow::Result<()> {
     let hup = tokio::spawn(sighup(process.control.clone()));
+    let beat = process
+        .health_file
+        .clone()
+        .map(|path| tokio::spawn(heartbeat(process.control.clone(), path)));
 
     let mut current = first;
     let mut previous_good: Option<Loaded> = None;
     let mut number: u64 = 1;
     let mut outcome: Option<ReloadOutcome> = None;
+    // The hash of the file the running generation came from (D-121), and
+    // whether the generation being started is a rollback.
+    let mut running_sha: Option<String> = None;
+    let mut rolled_back = false;
 
     let result = loop {
         process.control.set_phase(Phase::Starting);
@@ -435,20 +475,54 @@ pub async fn run(process: Process, mut requests: Requests, first: Loaded) -> any
                         o.error = Some(format!("{e:#}"));
                     }
                     current = previous;
+                    rolled_back = true;
                     continue;
                 }
                 None => break Err(e),
             },
         };
 
+        // D-121 — what is running, as an OTel event and a gauge: the file's hash
+        // and the generation, never its contents. `config.changed` compares the
+        // hash with the generation before, so a reload of an unchanged file, or a
+        // rollback, says so.
+        let previous_sha = running_sha.replace(current.sha256.clone());
+        let changed = previous_sha.as_deref().is_some_and(|p| p != current.sha256);
+        crate::metrics::config_generation(number);
+        match &previous_sha {
+            None => info!(
+                event = "simmer.config.loaded",
+                config.source = "startup",
+                config.generation = number,
+                config.sha256 = %current.sha256,
+                config.path = %process.control.path().display(),
+                "configuration loaded"
+            ),
+            Some(previous) => info!(
+                event = "simmer.config.loaded",
+                config.source = if rolled_back { "rollback" } else { "reload" },
+                config.generation = number,
+                config.sha256 = %current.sha256,
+                config.previous_sha256 = %previous,
+                config.changed = changed,
+                config.path = %process.control.path().display(),
+                "configuration loaded"
+            ),
+        }
         if let Some(o) = outcome.as_mut() {
             o.generation = Some(number);
+            crate::metrics::config_reload(o.outcome.as_str(), changed);
             info!(
-                generation = number,
-                outcome = o.outcome.as_str(),
-                requested_by = %o.requested_by,
-                drain_ms = o.drain_ms,
-                sha256 = %current.sha256,
+                event = "simmer.config.reload",
+                config.reload.outcome = o.outcome.as_str(),
+                config.reload.requested_by = %o.requested_by,
+                config.reload.drain_ms = o.drain_ms,
+                config.reload.error = o.error.as_deref().unwrap_or(""),
+                config.reload.process_restart_required = %o.process_restart_required.join(","),
+                config.generation = number,
+                config.sha256 = %current.sha256,
+                config.previous_sha256 = previous_sha.as_deref().unwrap_or(""),
+                config.changed = changed,
                 "reload complete (D-119)"
             );
             for section in &o.process_restart_required {
@@ -458,13 +532,14 @@ pub async fn run(process: Process, mut requests: Requests, first: Loaded) -> any
                 );
             }
         }
+        rolled_back = false;
         // D-119 — §4.2 accepts a literal secret, so startup and reload do too;
         // the admin API will not serve or accept such a file, and says why.
         if let Ok(paths) = config::secrets::literal_secrets(&current.text) {
             for path in paths {
                 warn!(
                     path = %path,
-                    "a likely secret holds a literal value rather than a ${{VAR}} reference;                      GET /config will refuse to serve this file (D-119)"
+                    "a likely secret holds a literal value rather than a ${{VAR}} reference; GET /config will refuse to serve this file (D-119)"
                 );
             }
         }
@@ -510,7 +585,62 @@ pub async fn run(process: Process, mut requests: Requests, first: Loaded) -> any
     };
 
     hup.abort();
+    if let Some(beat) = beat {
+        beat.abort();
+        let _ = beat.await;
+        // A stopped process is not healthy. Removed so that the probe says so at
+        // once, rather than after the file goes stale.
+        if let Some(path) = &process.health_file {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     result
+}
+
+/// D-120 — the heartbeat the container's health probe reads. Process scope, so
+/// it beats through a reload: the probe sees `draining`/`starting` and stays
+/// healthy, and a reload that never finishes still shows, as a state held too
+/// long ([`crate::healthcheck::judge`]).
+async fn heartbeat(control: ReloadControl, path: std::path::PathBuf) {
+    use crate::healthcheck::{unix_now, write_beat, Beat, BEAT_EVERY};
+
+    let pid = std::process::id();
+    let mut held: Option<(Phase, u64)> = None;
+    let mut warned = false;
+    let mut every = tokio::time::interval(BEAT_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let snapshot = control.snapshot();
+        let now = unix_now();
+        let since = match held {
+            Some((phase, since)) if phase == snapshot.state => since,
+            _ => now,
+        };
+        held = Some((snapshot.state, since));
+        let beat = Beat {
+            state: snapshot.state.as_str().to_string(),
+            generation: snapshot.generation,
+            at: now,
+            since,
+            pid,
+        };
+        let target = path.clone();
+        match tokio::task::spawn_blocking(move || write_beat(&target, &beat)).await {
+            Ok(Ok(())) => warned = false,
+            Ok(Err(e)) if !warned => {
+                warned = true;
+                warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "cannot write the heartbeat file; the container's health probe will fail. \
+                     Set {} to a writable path (D-120)",
+                    crate::healthcheck::HEALTH_FILE_ENV
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 enum Event {
@@ -639,7 +769,7 @@ impl Generation {
             ramps = config.ramps.len(),
             default_ramp = %config.default_ramp,
             listeners = config.server.listeners.len(),
-            admin = %config.admin.listen,
+            admin = config.admin.listen.as_deref().unwrap_or("off (D-120)"),
             "starting simmer"
         );
         for ramp in config.ramps.iter() {
@@ -852,11 +982,26 @@ impl Generation {
             db: Some(Arc::clone(&backend.gauge)),
             reload: Some(process.control.clone()),
         };
-        let admin_listener = tokio::net::TcpListener::bind(&config.admin.listen)
-            .await
-            .map_err(|e| anyhow::anyhow!("binding admin listener {}: {e}", config.admin.listen))?;
-        let admin_addr = admin_listener.local_addr()?;
-        info!(addr = %admin_addr, "admin listener bound");
+        // D-120 — no `admin.listen`, no admin port.
+        let admin_listener = match &config.admin.listen {
+            Some(listen) => Some(
+                tokio::net::TcpListener::bind(listen)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("binding admin listener {listen}: {e}"))?,
+            ),
+            None => {
+                info!("admin.listen is not set: no admin port (D-120)");
+                None
+            }
+        };
+        let admin_addr = match &admin_listener {
+            Some(l) => {
+                let addr = l.local_addr()?;
+                info!(addr = %addr, "admin listener bound");
+                Some(addr)
+            }
+            None => None,
+        };
 
         // D-083 — the optional link proxy, bound with the other listeners.
         let link_proxy = match &config.link_proxy {
@@ -992,7 +1137,7 @@ impl Generation {
         // The admin API. Its graceful shutdown lets a request in flight finish —
         // which is what lets a reload's `202` reach its client before the port
         // it arrived on closes (D-119).
-        {
+        if let Some(admin_listener) = admin_listener {
             let stop = stop_accepting.clone();
             tasks.push(spawn_unit(async move {
                 axum::serve(admin_listener, admin::router(admin_state))

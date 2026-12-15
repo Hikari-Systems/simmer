@@ -85,8 +85,9 @@ services:
       # Both default to the local-development answer, so `docker compose up -d`
       # is unchanged. The acceptance suite overrides them in its own environment
       # and re-creates this one service: that is the whole mechanism by which the
-      # ramp is walked across simulated day boundaries (docs/ACCEPTANCE.md §3),
-      # since §2.2 rules out a hot reload.
+      # ramp is walked across simulated day boundaries (docs/ACCEPTANCE.md §3).
+      # A D-119 reload cannot do it: it keeps the process environment, and
+      # SIMMER_WARMUP_STARTED is an environment variable.
       SIMMER_CONFIG: "${SIMMER_CONFIG:-/app/simmer.yaml}"
       SIMMER_WARMUP_STARTED: "${SIMMER_WARMUP_STARTED:-2026-08-01T09:00:00Z}"
       # Where `simmer.acceptance.yaml` finds its certificate. Unused by

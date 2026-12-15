@@ -128,7 +128,7 @@ A few notes on running it:
 |---|---|
 | *(none)* | Run Simmer |
 | `hash-password` | Read a password on standard input and print its hash |
-| `healthcheck` | Exit 0 if the admin port answers. The image's `HEALTHCHECK` uses it |
+| `healthcheck` | Exit 0 if the server's heartbeat file is fresh; needs no port. The image's `HEALTHCHECK` uses it |
 | `replay` | Re-send captured mail to another Simmer, for debugging. This delivers mail |
 
 ## Links

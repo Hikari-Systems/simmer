@@ -5765,6 +5765,225 @@ by the sweeper, so up to an hour stale), `simmer_partial_ramp_members_evicted_to
 {ramp,route}`, and `partial_ramp.member = true` on `simmer.relay` and
 `simmer.route` when membership is what decided.
 
+### D-119 — The configuration is read back and changed through the admin port; a reload is a restart without the exit (§2.2, §4.2, §9.7, §10.4)
+
+> **Asked for directly by the spec's author, 2026-12-15**, for an MCP server that
+> can read and change a running Simmer's configuration. The design was settled in
+> conversation and is recorded in `docs/CONTROL_API.md` §2 (S1–S13), which also
+> holds the phase-by-phase progress log.
+
+**The file is the only source of truth.** Nothing about the configuration is held
+in the database or in memory that the file does not say. The API reads and writes
+the file; something else (an operator, a deployment tool) may write it too; and a
+*reload* makes the running process match it.
+
+**A reload is §10.4's drain followed by a fresh start, in the same process.**
+`lifecycle::run` owns a loop of *generations*. A generation is everything
+`main.rs` used to build: the database backend and its migrations, the engine,
+**every listener — the admin port included**, the link proxy, the sweepers, the
+preflight loop, the capture writer and the gauge and upkeep tasks. A reload
+drains the running generation exactly as `SIGTERM` does (stop accepting, the
+30 s grace, D-106's wait for relays, `release_outstanding`, the pools, the
+capture flush) and then starts the next from the file. Nothing is swapped under a
+transaction in flight, so one transaction always runs under one configuration and
+§1.1 holds by construction; and nothing is left listening across the gap, so a
+client sees a refused connection (temporary, retried) rather than an answer from
+a half-built process.
+
+*Process* scope is what cannot be rebuilt: the `tracing` subscriber and the OTLP
+providers (global), the Prometheus recorder (one per process, D-093) and the
+signal handlers. `logging`, `telemetry` and `admin.metrics` are therefore fixed
+for the life of the process. A reload that changes them still happens, and
+reports them in `process_restart_required` (`config::reload::PROCESS_SCOPE`,
+compared on the raw text so a `${VAR}` reference that did not change does not
+read as a change). **A secret's value cannot change on a reload either**: a
+reference resolves against the process environment, which a reload keeps.
+Rotating a secret is still a restart.
+
+**Validate, then answer, then close.** A reload request — `POST /reload`, an
+accepted write, or `SIGHUP` — runs the whole of `config::from_str` (§4.2, the
+§6.6 probe, D-069) on the file *before* anything drains. An invalid file is
+refused (`422` with every violation, or an `ERROR` line for `SIGHUP`), recorded
+as `rejected`, and the running generation carries on untouched. A valid one is
+answered `202 restart initiated`, and only then is the loop signalled: the admin
+server shuts down through axum's graceful shutdown, so the response that started
+it is written in full before its own listener closes. The candidate travels with
+the signal, so the file is not read a second time in a race with its writer. One
+request at a time: a second, before the first has drained, is `409`.
+
+**A generation that cannot start rolls back.** A bind that fails, a database that
+cannot be reached, a capture directory that has gone: the loop starts the
+previous good configuration instead and records `failed_rolled_back` with the
+error. The process never ends up serving nothing because of a reload. (Startup
+itself has no previous configuration, and still refuses to start, as §4.2 says.)
+
+**The outcome is read from `GET /config`.** There is no `GET /reload`:
+`?format=json` carries `generation`, `loaded_at`, `loaded_sha256`, `state`
+(`starting`, `running`, `draining`) and `reload` — who asked, when, the outcome
+(`applied`, `rejected`, `failed_rolled_back`), the error or violations, the
+drain time and `process_restart_required`. The plain YAML form carries the
+generation and outcome as headers, and the file's sha256 as its `ETag`.
+
+**Why the admin port, and why bearer tokens.** The control API must close during
+a reload anyway, so a listener of its own would buy nothing; the admin port is
+already config-defined and owned by the generation. The endpoints sit beside
+§9.3's, unprefixed, behind the same `admin::auth::Actor` check (D-053, D-055):
+`Authorization: Bearer`, compared in constant time against every configured
+token with no early exit, `401` with `WWW-Authenticate` otherwise, and the
+token's *name* in every audit line. An API key header was considered and dropped:
+it would be a second credential scheme for the same port.
+
+**Secrets must be `${VAR}` references, and the API never returns one.**
+`config::secrets` finds likely-secret fields — explicit paths (`database.url`,
+`telemetry.headers.*`) plus a name rule (`password`, `secret`, `token`,
+`api_key`, `*_key`, `*_hash`; `private_key`, `certificate` and `username`
+excluded), pinned by a test against the schema's field names — holding anything
+other than exactly one reference. `GET /config` on such a file is `409` with the
+paths and no YAML; a write of one is `400`; and **the diff is withheld** whenever
+either side holds one, since a diff line *is* the value (the first draft echoed
+it; the test caught it). Startup and reload only warn: refusing would amend §4.2
+for every deployment, including those that never use the API. Because of this
+rule there is no redaction and no placeholder to round-trip: every value `/config`
+returns is safe to return. D-055's "no `@` in a read response" test is **not**
+extended to `/config`: the file legitimately carries operator-written addresses
+(`envelope_from`, sender rules), and the rule is about recipients, of which it
+carries none.
+
+**Writes are opt-in and optimistic.** `admin.config_writable` (default `false`)
+gates `PUT`/`PATCH /config` and `POST /config/restore-previous`; `POST
+/config/validate` writes nothing and is always available. A write must carry
+`If-Match` with the sha256 it was based on (`428` without, `412` if stale), so
+two writers cannot overwrite each other unseen. It is written atomically — a
+temporary file beside it, fsync, rename, the directory fsynced — keeping the old
+version as `<file>.prev`, which is what restore-previous puts back. The rename is
+why a read-only container needs a writable *directory* for the file, not just a
+writable file (`test/compose/writable.yml`).
+
+**PATCH loses comments, knowingly.** `config::patch` applies `set`, `remove` and
+`append` to the parsed tree — JSON Pointer paths plus a `key=value` segment that
+picks a list entry by name — and re-serialises it. The shipped `simmer.yaml`
+goes from 455 lines to 205 on its first PATCH. The response says
+`comments_lost: true` and the diff shows it; a client that cares edits the text
+and `PUT`s it. No comment-preserving YAML editor in Rust was judged trustworthy
+enough to write a mail relay's configuration.
+
+**Warnings describe, never block.** On every validate and write:
+a route's or ramp group's warm-up changed (today's row keeps today's allowance,
+D-026); a ramp, route or ramp group added or removed (state is kept by name, so
+a rename starts over); `admin.listen` moving; process-scope sections; and the
+chains the candidate would **newly** leave with no eligible route (D-057,
+`mutate::exhaustion_for` over the candidate's ramps against live state).
+
+**Several instances.** Each reloads its own file; keeping files in step is the
+writer's job. `file_sha256` against `loaded_sha256` (and across instances) makes
+skew visible.
+
+**What it costs.** A reload is an outage of every port for the length of the
+drain — milliseconds when idle, up to the 30 s grace when a session is open.
+SMTP clients retry; Docker's healthcheck and a Prometheus scrape see a gap.
+
+### D-120 — The admin port is off unless configured, and the health probe reads a heartbeat (§4.1, §9, §12.2)
+
+> **Asked for directly by the spec's author, 2026-12-15**, while reviewing D-119:
+> "the admin port should be off unless a port number is configured", and then,
+> asked what the container's health probe should do without it, for "something
+> else … to communicate process health".
+
+**The port.** `admin:` and `admin.listen` are both optional. With no `listen`
+there is no admin listener at all: no §9 API, no `/metrics`, no `/health`, no
+D-119 `/config` or `/reload`. A reload is then `SIGHUP` only. Every
+configuration written before this sets `listen` (§4.1 required it), so nothing
+changes for them. A token is required only when there is a port. A setting that
+configures a port that is not there — `auth_token`, `tokens`, `metrics` enabled,
+`config_writable` — is a §4.2 **violation**, not a warning: a key that silently
+does nothing is what D-114 already refuses. `metrics: false` says nothing that
+is not already true, and is accepted. D-093's "`admin.metrics` is not set"
+warning is only given when there is a port for it to be about.
+
+**The probe.** `server healthcheck` used to ask `/healthcheck` on the admin
+port, and with the port optional that cannot be the bare probe. It now reads a
+**heartbeat file** instead:
+
+- A process-scope task (`lifecycle::heartbeat`) writes `state`, `generation`,
+  `at`, `since` and `pid` as `key=value` lines every 5 s, atomically (a
+  temporary file, then a rename), to `$SIMMER_HEALTH_FILE`, default
+  `/tmp/simmer.health` — on the container's tmpfs, so writable under
+  `read_only: true` and empty in every new container. It is removed when the
+  process stops.
+- The probe passes when the last beat is under 30 s old, **and** the state is
+  `running` or has not been `starting`/`draining` for more than 120 s
+  (`healthcheck::judge`, pure and unit-tested). It reads no configuration and
+  opens no socket.
+
+Why a file and not the obvious alternatives:
+
+- **It proves more than a port does.** The kernel completes a TCP handshake
+  into the listen backlog when the runtime behind it is wedged; a heartbeat stops
+  when the runtime stops getting things done.
+- **It does not flap on a reload.** D-119 closes every port for the drain. The
+  heartbeat is process scope, so it beats `draining` throughout, and a reload
+  that never finishes still fails the probe, by the 120 s rule.
+- **A TCP connect to an SMTP listener** was rejected for both reasons, and for
+  implicit-TLS-only and `allowed_cidrs` configurations it fits badly. **A Unix
+  socket answering a status line** would work, but it is a second listener to
+  secure and drain, for the same information.
+
+The HTTP forms are unchanged — `healthcheck deps` and `healthcheck <host>
+[<port>]` still ask `/healthcheck` — and fail saying so when there is no admin
+port. `/health` and `/healthcheck` stay on the admin port for load balancers
+and people. The Dockerfile's `HEALTHCHECK` line is unchanged.
+
+**A divergence from the house probe.** D-060 kept `src/healthcheck.rs` "behaving
+identically" to `hs_utils::healthcheck`, so that an operator who knows one
+service's probe knows them all. The command line and exit codes are still the
+same; what the bare form checks is not. Recorded here rather than worked around.
+
+**What it costs.** One small write to tmpfs every five seconds. A deployment
+without `/tmp` (or with it read-only) must set `SIMMER_HEALTH_FILE` to a
+writable path, or the probe fails — logged once, at `WARN`, when the first
+write fails.
+
+### D-121 — Each configuration load and reload is an OTel event carrying the file's hash (§9.1, §9.6)
+
+> **Asked for directly by the spec's author, 2026-12-15**: "make sure the reloads
+> are emitted as otel events. You don't need to emit the actual config … but do
+> emit a hash or generation identifier for the config used during
+> initialisation … I want to be able to tell whether the config changed or not."
+
+Two `tracing` events with an `event` field, in D-113's style, so they reach
+stdout and, with `telemetry` on, the OTLP log export:
+
+- **`simmer.config.loaded`**, every time a generation starts: at startup, after
+  a reload, and after a rollback. It carries `config.source`, `config.generation`,
+  `config.sha256` and `config.path`. After startup it also carries
+  `config.previous_sha256` and `config.changed`.
+- **`simmer.config.reload`**, once per reload request when its outcome is known.
+  An accepted request fires it after the new generation starts. A refused one
+  fires it at refusal, at `WARN`. It carries the outcome, the requester, what
+  is running and what ran before, `config.changed`, and per outcome the drain
+  time, the error, or the candidate's hash and violation count.
+
+**The identity is the file's sha256**: the same value as D-119's `ETag` and
+`loaded_sha256`. It is computed over the raw text, references and all. That is
+enough, because a reload cannot change a reference's value (D-119), so within a
+process the hash names the configuration in force. Across a process restart the
+same hash can mean different values if the environment changed. That is the one
+case it cannot see. **The contents are never exported**: not the YAML, not a
+resolved value, and not a violation's text (only the count).
+
+`config.changed` compares with the generation that ran before, not with
+anything older. So a reload of an unchanged file is `false`, a rollback is
+`false` (the previous configuration is the one running again), and a refused
+reload is `false` (nothing restarted).
+
+**Two metrics** for dashboards that want a number:
+- `simmer_config_generation`, a gauge;
+- `simmer_config_reloads_total{outcome,changed}`, bounded at six series.
+
+A gauge labelled with the hash was considered and dropped. The Prometheus
+exporter would hold a series for every hash ever loaded, for the life of the
+process, and the events already carry the hash.
+
 ## Still open — to settle at the start of the phase that needs them
 
 Raised during planning, defaulted as described, and worth an explicit call before

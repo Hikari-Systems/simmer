@@ -584,3 +584,122 @@ async fn the_group_daily_decision_is_an_exported_span_event() {
     assert_eq!(get("required").as_deref(), Some("900"));
     assert_eq!(get("previous_committed").as_deref(), Some("950"));
 }
+
+// -- D-121: the configuration's identity, as events ---------------------------
+
+fn log_attrs(
+    record: &opentelemetry_sdk::logs::SdkLogRecord,
+) -> std::collections::HashMap<String, String> {
+    use opentelemetry::logs::AnyValue;
+    record
+        .attributes_iter()
+        .map(|(k, v)| {
+            let v = match v {
+                AnyValue::String(s) => s.as_str().to_string(),
+                AnyValue::Int(i) => i.to_string(),
+                AnyValue::Boolean(b) => b.to_string(),
+                other => format!("{other:?}"),
+            };
+            (k.as_str().to_string(), v)
+        })
+        .collect()
+}
+
+/// Every exported `event` of this name whose attributes satisfy `keep`.
+fn config_events(
+    name: &str,
+    keep: impl Fn(&std::collections::HashMap<String, String>) -> bool,
+) -> Vec<std::collections::HashMap<String, String>> {
+    exported()
+        .logs
+        .get_emitted_logs()
+        .expect("logs")
+        .iter()
+        .map(|l| log_attrs(&l.record))
+        .filter(|a| a.get("event").map(String::as_str) == Some(name))
+        .filter(|a| keep(a))
+        .collect()
+}
+
+#[tokio::test]
+async fn every_configuration_load_and_reload_is_an_event_naming_its_hash() {
+    use support::lifecycle::{config, free_port, Harness};
+    exported();
+    let down = FakeDownstream::start(Script::default()).await;
+    let (smtp, admin) = (free_port(), free_port());
+    let first = config(down.addr, smtp, admin, "d121-first@example.com");
+    let second = config(down.addr, smtp, admin, "d121-second@example.com");
+    let sha = |t: &str| simmer::lifecycle::sha256_hex(t.as_bytes());
+    let (sha1, sha2) = (sha(&first), sha(&second));
+    let h = Harness::start(&first).await;
+
+    // An unchanged file reloaded, then a changed one, then an invalid one.
+    h.control.request("same").expect("accepted");
+    h.running(2).await;
+    h.rewrite(&second);
+    h.control.request("changed").expect("accepted");
+    h.running(3).await;
+    h.rewrite("not: [valid");
+    assert!(h.control.request("broken").is_err());
+    h.stop().await;
+    exported().logger.force_flush().expect("flush logs");
+
+    let ours = |a: &std::collections::HashMap<String, String>| {
+        [&sha1, &sha2]
+            .iter()
+            .any(|s| a.get("config.sha256") == Some(*s))
+    };
+    let loaded = config_events("simmer.config.loaded", ours);
+    let summary: Vec<_> = loaded
+        .iter()
+        .map(|a| {
+            (
+                a["config.source"].clone(),
+                a["config.generation"].clone(),
+                a.get("config.changed").cloned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("startup".into(), "1".into(), None),
+            ("reload".into(), "2".into(), Some("false".into())),
+            ("reload".into(), "3".into(), Some("true".into())),
+        ],
+        "{loaded:#?}"
+    );
+    assert_eq!(loaded[0]["config.sha256"], sha1);
+    assert_eq!(loaded[2]["config.sha256"], sha2);
+    assert_eq!(loaded[2]["config.previous_sha256"], sha1);
+
+    let reloads = config_events("simmer.config.reload", ours);
+    let summary: Vec<_> = reloads
+        .iter()
+        .map(|a| {
+            (
+                a["config.reload.outcome"].clone(),
+                a["config.reload.requested_by"].clone(),
+                a["config.changed"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("applied".into(), "same".into(), "false".into()),
+            ("applied".into(), "changed".into(), "true".into()),
+            ("rejected".into(), "broken".into(), "false".into()),
+        ],
+        "{reloads:#?}"
+    );
+    let rejected = &reloads[2];
+    assert_eq!(rejected["config.sha256"], sha2, "what is still running");
+    assert_eq!(rejected["config.candidate_sha256"], sha("not: [valid"));
+
+    // The hash, never the file: nothing exported carries the configuration.
+    for a in loaded.iter().chain(&reloads) {
+        let text = format!("{a:?}");
+        assert!(!text.contains("d121-second@example.com"), "{text}");
+    }
+}

@@ -270,7 +270,7 @@ Confirmed 2026-12-15. Finished the same day.
 - [x] The §12.3 acceptance suite: 5 passed.
 - **Found, not fixed (for Rick):** PATCH re-serialises the document, so it loses every comment. On the shipped simmer.yaml the first PATCH takes it from 455 lines to 205. The response says `comments_lost: true` and the diff shows it, but the cost is real.
 
-### Phase 4 — documentation and the spec amendment — todo
+### Phase 4 — documentation and the spec amendment — **done**
 - [ ] D-119 in DECISIONS.md
 - [ ] SPEC amendments with markers: §2.2, §2.3, §4.1, §4.2, §9.7 (new), §10.4, §13. **Wording approved by Rick before committing.**
 - [ ] the docs/manual/12-admin-api.md section, reference.md, an example config
@@ -284,6 +284,145 @@ Confirmed 2026-12-15. Finished the same day.
 - [ ] the 27 tools, tools/list filtered by permission, the resource, the instructions
 - [ ] tests: architecture plus a mutation run; scope and access against a test issuer; tool integration against the compose stack
 - [ ] a manual Claude Code session
+
+- [ ] **Requested 2026-12-15:** a `docker-compose.yml` in simmer-mcp for observing runtime changes:
+  - simmer, with its config in a writable volume;
+  - one Mailpit per route (warming and overflow);
+  - an OTel collector and Jaeger;
+  - the MCP server.
+  The point is to change behaviour through the MCP tools and measure mail being redirected: Mailpit's message counts per instance, D-121's config events and the relay spans in Jaeger. To be planned at the start of phase 5.
+
+## 8. SPEC.md wording — approved and applied 2026-12-15
+
+Drafted in phase 4, approved by Rick, and applied to `SPEC.md` verbatim. Kept here as the
+record of what was approved. Each block says where it went and what it replaced.
+
+**§2.2, replacing the last bullet ("No hot config reload. Configuration changes require a restart."):**
+
+> - **No hot config reload.** A configuration change takes effect through a *reload*: §10.4's
+>   drain of every listener, the admin port included, followed by a fresh start from the
+>   configuration file, in the same process. Nothing is swapped under a transaction in flight,
+>   so one transaction always runs under one configuration (§1.1). `logging`, `telemetry` and
+>   `admin.metrics` are fixed for the life of the process, and a `${VAR}` reference resolves
+>   against the process environment, which a reload keeps: changing any of these, or rotating a
+>   secret, is still a restart. *(Amended 2026-12-15 — was "Configuration changes require a
+>   restart." See `DECISIONS.md` D-119.)*
+
+**§2.3, a third item under "Two operational constraints" (and "Two" becomes "Three"):**
+
+> 3. **Each instance reloads its own file.** §9.7's reload acts on one process. Keeping several
+>    instances' files the same is the job of whatever writes them; `GET /config` reports the
+>    file's hash and the hash it was loaded from, so skew is visible. Item 1 applies to a reload
+>    exactly as to a rolling deploy. *(Added. See `DECISIONS.md` D-119.)*
+
+**§4.1, the example's `admin:` block becomes:**
+
+> ```yaml
+> admin:                                 # optional; no listen => no admin port (§9)
+>   listen: "127.0.0.1:8080"
+>   auth_token: "${SIMMER_ADMIN_TOKEN}"
+>   metrics: true                        # default false; or { enabled, idle_timeout } (§9.1)
+>   config_writable: false               # default false; may §9.7 rewrite this file
+> ```
+
+**§4.2, its title "Startup validation" becomes "Validation", and a paragraph is added after the list:**
+
+> A reload (§9.7) runs the same validation on the file **before** anything drains. A file that
+> fails it is refused with every violation, and the running configuration carries on
+> untouched. A configuration that validates but cannot start (a port in use, the database
+> unreachable) is replaced by the previous one, which is started again. A likely secret
+> (§9.7) holding a literal rather than a `${VAR}` reference is a warning here, not a
+> violation. *(Added. See `DECISIONS.md` D-119.)*
+
+**§4.2, two items added to the list:**
+
+> - `admin.listen` is set and no admin credential is configured. *(Was unconditional. See
+>   `DECISIONS.md` D-120.)*
+> - `admin.auth_token`, `admin.tokens`, `admin.metrics` enabled, or `admin.config_writable` is
+>   set without `admin.listen`: there is no admin port for it to apply to. *(Added. See
+>   `DECISIONS.md` D-120.)*
+
+**§9.7, new, after §9.6:**
+
+> ### 9.7 Configuration API
+>
+> On the admin port, behind the bearer token of §9.3, with every request logged at `INFO`
+> with the acting token's identifier.
+>
+> - `GET /config` — the configuration file as written, `${VAR}` references unresolved. Its
+>   sha256 is the `ETag`. `?format=json` adds the hash the running configuration was loaded
+>   from, the reload generation, and the last reload's requester, outcome (`applied`,
+>   `rejected`, `failed_rolled_back`), violations or error, and drain time.
+> - `POST /reload` — validate the file (§4.2) and answer `422` with every violation, or
+>   `202`, then reload: every listener, this one included, closes once the `202` has been
+>   written, the process drains as §10.4 describes, and starts again from the file. `SIGHUP`
+>   does the same. One reload at a time; a second is `409`.
+> - `POST /config/validate` — what a candidate file, or a set of operations on the current
+>   one, would do: violations, a diff, and warnings. Writes nothing.
+> - `PUT /config`, `PATCH /config`, `POST /config/restore-previous` — only with
+>   `admin.config_writable`. Each requires `If-Match` with the file's current hash (`428`
+>   without it, `412` if stale), is refused `422` if the result would fail §4.2, writes the
+>   file atomically keeping the previous version, and reloads. `PATCH` takes `set`, `remove`
+>   and `append` operations addressed by JSON Pointer, with `key=value` selecting a list entry
+>   by name; it re-serialises the file and does not keep its comments.
+>
+> **Secrets are references, and the API never returns one.** A likely secret — a password,
+> token, key or hash, `database.url`, a `telemetry.headers` value — must be exactly one
+> `${VAR}` reference. `GET /config` on a file holding a literal answers `409` naming the
+> fields and returns no configuration; a write of one is `400`; and no diff is returned when
+> either side holds one.
+>
+> Warnings never block a write: a schedule change that waits for the day boundary (D-026), a
+> chain the change would leave with no eligible route (§10.3), a ramp, route or ramp group
+> added or removed (state is kept by name, so a rename starts its ramp again), the admin port
+> moving, and a section that needs a process restart. *(Added. See `DECISIONS.md` D-119.)*
+
+**§9, a paragraph under the heading, before §9.1:**
+
+> The control plane is served on the admin port, which exists only when `admin.listen` is set.
+> Without it there is no metrics endpoint, no read or write API, no dry run and no configuration
+> API, and a reload is `SIGHUP` only. *(Added. See `DECISIONS.md` D-120.)*
+
+**§9.3, one sentence at the end:**
+
+> The configuration itself is read and changed through §9.7. *(Added. See `DECISIONS.md`
+> D-119.)*
+
+**§10.4, title "Shutdown" becomes "Shutdown and reload", and a paragraph is added at the end:**
+
+> A reload (§9.7) runs the same sequence, from "stop accepting" to "drain pools", on every
+> listener including the admin port, and then starts again from the configuration file instead
+> of exiting. While it runs, every port refuses connections: an SMTP client sees a transient
+> failure and retries. *(Added. See `DECISIONS.md` D-119.)*
+
+**§12.2, replacing "Health check hits `/health`.":**
+
+> The container's health check reads a heartbeat file the process writes every five seconds,
+> and passes while it is fresh and the process is not stuck starting or reloading. It needs no
+> port, so it works without an admin port and stays healthy through a reload. It does not
+> check the database: a restart does not fix a database outage. *(Amended 2026-12-15 — was
+> "Health check hits `/health`", which the image had not done since phase 1: it called
+> `/healthcheck`, liveness only. See `DECISIONS.md` D-120.)*
+
+**§9.1, two metrics added to the list, and §9.6, a sentence under what is exported:**
+
+> - `simmer_config_generation` (gauge) and `simmer_config_reloads_total{outcome,changed}`
+>   (counter). *(Added. See `DECISIONS.md` D-121.)*
+
+> Every configuration load and every reload is a log record with an `event` attribute,
+> `simmer.config.loaded` or `simmer.config.reload`, naming the configuration by its file's
+> sha256 and saying whether it changed. Never the configuration itself. *(Added. See
+> `DECISIONS.md` D-121.)*
+
+**§13, a new item:**
+
+> 15. The configuration API and in-process reload (§9.7); the admin port made optional, and the
+>     heartbeat health check (§12.2). *(Added. See `DECISIONS.md` D-119, D-120.)*
+
+**Not amended, deliberately:** §9.2 (no read endpoint carries a recipient, and `/config`
+carries none, though it does carry operator-written sender addresses), §9.5 (logging is
+unchanged), and §12.2 (the container is still read-only; the writable volume is a deployment
+choice, documented in the manual).
 
 ## 7. Progress log
 
@@ -345,3 +484,23 @@ Newest last. One entry per sitting: what landed, the commit, what was verified, 
     - both writes logged "configuration file written (D-119)" with the actor, action, comment and from/to sha.
   - The local stack was put back to plain afterwards. The simmer_config volume is left in place; remove it with `docker volume rm simmer_config`.
   - **Dependency:** similar 3.3.0 (Apache-2.0, with no dependencies of its own), recorded in LICENSES.md §11.
+- **2026-12-15** — **Phase 3 committed** as dddaed4. **Phase 4, step 1 done:**
+  - D-119 in DECISIONS.md;
+  - the manual: 12-admin-api.md gains "The configuration" (with how the token is checked), 14-operations.md gains "Reloading the configuration", plus reference.md and starter.yaml;
+  - CLAUDE.md: the key files and a ninth bite;
+  - STATE.md;
+  - the deny.toml reason, the docker-compose.yml comment and the simmer.yaml header.
+  - **A fix found while writing the manual:** PATCH used axum's `Json` extractor. A malformed body got 415 or 422, before the writable and If-Match checks, and 422 reads as "invalid configuration". It now parses in the handler and answers 400 in its turn, and a test covers it.
+  - **Step 2:** the SPEC.md wording is drafted in §8 above and awaits Rick's approval.
+- **2026-12-15** — **D-120 added in phase 4**, at Rick's request.
+  - The admin port is off unless `admin.listen` is set. Settings that configure a missing port are §4.2 violations.
+  - The bare `server healthcheck` reads a heartbeat file (`/tmp/simmer.health`, overridden by `SIMMER_HEALTH_FILE`). A process-scope task writes it every 5 s. It is healthy when fresh (< 30 s) and not stuck starting or draining (< 120 s). `healthcheck deps` and `healthcheck <host>` are still HTTP.
+  - **Tests:** 7 heartbeat and argument unit tests; 3 validation tests; 2 lifecycle tests (no admin port, then relay and SIGHUP-style reload; the heartbeat beats `draining` through a reload and is removed at stop); a unit test for the warning when `admin.listen` is removed.
+  - The §8 spec draft now covers §4.1, §4.2, the §9 preamble and §12.2. §12.2 already diverged: it said `/health` while the image called `/healthcheck`.
+- **2026-12-15** — **D-121 added**, at Rick's request: `simmer.config.loaded` and `simmer.config.reload` events carrying the file's sha256, generation and `config.changed`; `simmer_config_generation` and `simmer_config_reloads_total{outcome,changed}`. Test: tests/telemetry.rs, over the in-memory exporter (startup, unchanged reload, changed reload, refused reload), with a mutation check. Draft §8 gains §9.1/§9.6 lines.
+- **2026-12-15** — **Phase 4 done.**
+  - Rick approved the §8 wording, and it was applied to SPEC.md verbatim.
+  - The §12.2 claim was checked first: git history shows the image has called `/healthcheck` since phase 1 (9805fa1).
+  - CLAUDE.md's amendment list now includes 2026-12-15.
+  - Committed with D-120 and D-121.
+  - **Next:** phase 5, simmer-mcp, including the requested compose stack. It starts with a plan and Rick's confirmation.

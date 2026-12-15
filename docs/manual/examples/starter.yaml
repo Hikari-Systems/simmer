@@ -42,6 +42,8 @@ admin:
   listen: "0.0.0.0:8080"
   auth_token: "${SIMMER_ADMIN_TOKEN}"
   metrics: true
+  # Let PUT/PATCH /config change this file (D-119). Needs a writable directory.
+  config_writable: false
 
 default_ramp: main
 ramps:

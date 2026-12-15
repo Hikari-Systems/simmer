@@ -41,7 +41,11 @@ D-117), both asked for directly; and O-21, settled the same day as D-118 — an 
 share keeps a stored, hashed **membership** of who it mailed, a deliberate exception to
 §7.3's "no record of every address mailed" that the author accepted knowingly. And
 the same day's for **ramp groups** (§3.4's one exception to "ramps share nothing", and
-the sections D-116 lists), asked for directly.
+the sections D-116 lists), asked for directly. And the 2026-12-15 one for the
+**configuration API and in-process reload** (§2.2, §2.3, §4.1, §4.2, §9, §9.1, §9.3, §9.6,
+§9.7 new, §10.4, §12.2, §13 — D-119, D-120, D-121), asked for directly: a reload is a
+whole drain and a whole start, the admin port is off unless `admin.listen` is set, and
+the container's health probe reads a heartbeat file.
 
 ## The four things that will bite you
 
@@ -171,6 +175,23 @@ sweeper-only gauge reads 0 for the first hour, which is what F17 was.
 
 `docs/CAPTURE.md` is the long form.
 
+And a ninth, from D-119, which is §1.1 and the control plane's honesty together:
+**a reload is a whole drain and a whole start, and nothing in between.** A
+generation (`lifecycle.rs`) is everything `main.rs` used to build, the admin port
+included, and a reload is §10.4's drain of it followed by a fresh one from the
+file. Do not make any piece "hot": a config swapped under a transaction in flight
+breaks one-transaction-one-configuration, and a listener kept open across the gap
+answers from a half-built process. The `202` is written *before* the admin
+listener closes (axum graceful shutdown), so do not move the signal ahead of the
+response. Validation runs before the drain, so an invalid file never interrupts
+anything; a generation that fails to start rolls back to the previous good one.
+`logging`, `telemetry` and `admin.metrics` are process scope and cannot reload,
+nor can a `${VAR}`'s value. And **the configuration API never returns a secret
+value**: likely secrets must be `${VAR}` references (`config::secrets`), `GET
+/config` refuses a file holding a literal, and the diff is withheld when either
+side holds one — the first draft echoed a refused password in a `+` line. Anything
+new that returns configuration text goes through the same check.
+
 ## Build and run
 
 ```sh
@@ -233,7 +254,9 @@ found.
 
 The `server` binary has three subcommands, each a no-op unless it is `argv[1]`
 and each running before the config is read: `hash-password`, `healthcheck`, and
-`replay` (D-086). `replay` is the only one that needs the runtime.
+`replay` (D-086). `replay` is the only one that needs the runtime. The bare
+`healthcheck` reads D-120's heartbeat file and nothing else; the admin port is
+optional and off unless `admin.listen` is set, so never make the probe need it.
 
 The §12.3 acceptance suite runs against its own stack and is **not** in
 `cargo test` — it needs Docker and a couple of minutes of container restarts:
@@ -398,6 +421,23 @@ src/admin/view.rs        §9.2's projections. The row wins over the schedule (D-
 src/admin/auth.rs        §9.3's token. Reads need it too (D-055); named (D-053)
 src/admin/mutate.rs      §9.3. Every mutation says which chains it just emptied
 src/admin/dryrun.rs      §9.4 over the REAL engine. It reserves and counts nothing
+src/lifecycle.rs         D-119 — the generation loop: start, drain, reload, roll back.
+                         Also D-120's heartbeat task, process scope so it beats through
+                         a reload
+src/healthcheck.rs       the probe. Bare: the heartbeat file (D-120). deps/host: HTTP
+                         PROCESS scope (subscriber, recorder, signals) is built once in
+                         main.rs; EVERYTHING else, the admin port too, is a generation
+src/config/reload.rs     which sections a reload cannot apply, compared on RAW text
+src/config/secrets.rs    D-119's likely-secret check. A test pins it to the schema's
+                         field names: a new secret-looking field fails until decided
+src/config/patch.rs      PATCH's set/remove/append. JSON Pointer + `key=value` by name
+src/admin/config_api.rs  GET /config and POST /reload. The 202 precedes the close
+src/admin/config_write.rs  validate, PUT, PATCH, restore-previous: If-Match, secrets,
+                         §4.2, atomic write + .prev. NO diff over a literal secret
+tests/reload.rs          D-119's loop: in-flight transactions, rollback, busy, ports
+tests/control_api.rs     GET /config and POST /reload on the real admin listener
+tests/control_write.rs   every write status code; a refused write changes no byte
+tests/support/lifecycle.rs  the whole-process harness and a raw HTTP client
 src/bin/loadgen.rs       the acceptance suite's sender; NOT in the shipped image
 tests/support/mod.rs     the scripted fake downstream (§12.3)
 tests/rewrite_stability.rs  §6.6 as a proptest. It found two real bugs; keep it
@@ -452,7 +492,8 @@ the unmodified pattern.
 to need `unsafe`, it belongs in a dependency or not at all — ask first.
 
 **`hs-utils` is not a dependency** (D-060). It was one, for a single stdlib-only
-function, which now lives in `src/healthcheck.rs` behaving identically. So the
+function, which now lives in `src/healthcheck.rs` (behaving identically until
+D-120, which made the bare probe read a heartbeat file). So the
 pattern above is followed by *convention*, not by shared code: there are **no git
 dependencies at all**, `deny.toml` has no `allow-git` entry, and adding either is
 a decision rather than a Cargo.toml line. Do not reintroduce `hs-utils` to reach

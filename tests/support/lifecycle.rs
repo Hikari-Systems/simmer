@@ -78,6 +78,8 @@ pub struct Harness {
     pub smtp: SocketAddr,
     pub admin: SocketAddr,
     pub quota: Arc<GrantAllQuota>,
+    /// D-120's heartbeat file, in the harness's own directory.
+    pub health: PathBuf,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
     _dir: tempfile::TempDir,
 }
@@ -94,12 +96,20 @@ impl Harness {
 
         let first = lifecycle::Loaded::from_file(&path).unwrap_or_else(|e| panic!("{e}"));
         let smtp: SocketAddr = first.config.server.listeners[0].address.parse().unwrap();
-        let admin: SocketAddr = first.config.admin.listen.parse().unwrap();
+        // A configuration without an admin port (D-120) leaves this unspecified;
+        // a test of one has nothing to send it.
+        let admin: SocketAddr = first
+            .config
+            .admin
+            .listen_addr()
+            .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
+        let health = dir.path().join("simmer.health");
 
         let quota = Arc::new(GrantAllQuota::new());
         let store: Arc<dyn simmer::quota::QuotaStore> = quota.clone();
         let (control, requests) = ReloadControl::new(&path);
         let process = Process {
+            health_file: Some(health.clone()),
             control: control.clone(),
             metrics: None,
             gauge_interval: None,
@@ -120,6 +130,7 @@ impl Harness {
             smtp,
             admin,
             quota,
+            health,
             task,
             _dir: dir,
         };

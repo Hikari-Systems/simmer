@@ -49,12 +49,12 @@ async fn main() -> ExitCode {
     // runtime image has no curl. Falls back to the §4.1 default admin port when
     // the config cannot be read, so a broken config still fails the healthcheck
     // rather than panicking inside it.
-    healthcheck::check_subcommand(
-        config::load(config_path())
-            .ok()
-            .and_then(|c| c.admin.listen.parse::<std::net::SocketAddr>().ok())
-            .map_or(8080, |a| a.port()),
-    );
+    // The bare probe reads the heartbeat file and nothing else (D-120); only the
+    // HTTP forms ask for the admin port, from the configuration.
+    healthcheck::check_subcommand(|| match config::load(config_path()) {
+        Ok(c) => c.admin.listen_addr().map(|a| a.port()),
+        Err(_) => Some(8080),
+    });
 
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
@@ -138,6 +138,7 @@ async fn run() -> anyhow::Result<()> {
         metrics: metrics_handle,
         gauge_interval: telemetry.as_ref().and_then(|t| t.gauge_interval()),
         open_store: simmer::lifecycle::open_database(),
+        health_file: Some(simmer::healthcheck::health_file()),
     };
     let result = simmer::lifecycle::run(process, requests, loaded).await;
     if result.is_ok() {

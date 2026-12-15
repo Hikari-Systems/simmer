@@ -308,6 +308,19 @@ async fn patch_by_name_changes_one_value_and_the_next_message_uses_it() {
         .as_str()
         .unwrap()
         .contains("no entry has name: nonesuch"));
+
+    // A malformed body is 400 as well — not axum's 422, which would read as an
+    // invalid configuration.
+    let r = http_with(
+        w.h.admin,
+        "PATCH",
+        "/config",
+        Some(TOKEN),
+        &[("If-Match", &w.etag())],
+        r#"{"ops": [], "unknown": 1}"#,
+    )
+    .await;
+    assert_eq!(r.status, 400, "{r:?}");
     w.h.stop().await;
 }
 

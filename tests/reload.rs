@@ -169,7 +169,7 @@ async fn a_generation_that_cannot_start_rolls_back_to_the_previous_configuration
         outcome.error
     );
     assert_eq!(
-        s.addrs.unwrap().admin.port(),
+        s.addrs.unwrap().admin.expect("an admin port").port(),
         admin,
         "the old admin port again"
     );
@@ -254,4 +254,94 @@ async fn reservations_taken_before_a_reload_are_all_resolved() {
     assert_eq!(h.quota.committed().len(), 3);
     assert!(h.quota.released().is_empty());
     h.stop().await;
+}
+
+/// D-120 — the same configuration with no `admin:` block at all.
+fn without_admin(yaml: &str) -> String {
+    let start = yaml.find("admin:\n").expect("an admin block");
+    let end = start
+        + yaml[start..]
+            .find("\nlogging:")
+            .expect("logging follows admin")
+        + 1;
+    format!("{}{}", &yaml[..start], &yaml[end..])
+}
+
+#[tokio::test]
+async fn without_an_admin_port_nothing_listens_and_a_reload_still_works() {
+    let down = FakeDownstream::start(Script::default()).await;
+    let (smtp, admin) = (free_port(), free_port());
+    let yaml = without_admin(&config(down.addr, smtp, admin, "old@example.com"));
+    assert!(!yaml.contains("admin"), "{yaml}");
+    let h = Harness::start(&yaml).await;
+
+    let s = h.control.snapshot();
+    assert_eq!(s.addrs.as_ref().unwrap().admin, None);
+    assert!(refuses(format!("127.0.0.1:{admin}").parse().unwrap()).await);
+    h.send().await;
+
+    h.rewrite(&without_admin(&config(
+        down.addr,
+        smtp,
+        admin,
+        "new@example.com",
+    )));
+    let accepted = h.control.request("SIGHUP").expect("accepted");
+    assert_eq!(accepted.admin_listen, None);
+    h.running(2).await;
+    h.send().await;
+    assert_eq!(
+        down.last().unwrap().mail_from.as_deref(),
+        Some("new@example.com")
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_heartbeat_beats_through_a_reload_and_goes_at_stop() {
+    use simmer::healthcheck::{judge, unix_now, Beat};
+
+    let down = FakeDownstream::start(Script::default()).await;
+    let (smtp, admin) = (free_port(), free_port());
+    let h = Harness::start(&config(down.addr, smtp, admin, "old@example.com")).await;
+    let read = || Beat::parse(&std::fs::read_to_string(&h.health).unwrap_or_default());
+
+    // The first beat is written at once.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while read().map(|b| b.state) != Some("running".into()) {
+        assert!(tokio::time::Instant::now() < deadline, "no running beat");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let text = std::fs::read_to_string(&h.health).unwrap();
+    assert_eq!(judge(Some(&text), unix_now()), Ok(()));
+
+    // Hold the drain open with a session, and wait for a beat that says so:
+    // every port is closed now, and the heartbeat is what is still answering.
+    let mut c = Client::connect(h.smtp).await;
+    c.hello().await;
+    h.control.request("test").expect("accepted");
+    // NOOPs keep the session inside its 5 s command timeout, which would
+    // otherwise end it — and the drain with it — before the next beat.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        if read().map(|b| b.state) == Some("draining".into()) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no draining beat");
+        assert_eq!(c.command("NOOP").await.code, 250);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(refuses(h.smtp).await);
+    let text = std::fs::read_to_string(&h.health).unwrap();
+    assert_eq!(
+        judge(Some(&text), unix_now()),
+        Ok(()),
+        "a reload is healthy"
+    );
+
+    c.command("QUIT").await;
+    h.running(2).await;
+    let health = h.health.clone();
+    h.stop().await;
+    assert!(!health.exists(), "a stopped process leaves no heartbeat");
 }

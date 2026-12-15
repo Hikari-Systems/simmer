@@ -118,7 +118,7 @@ mod tests {
 
     fn admin(auth_token: Option<&str>, tokens: &[(&str, &str)]) -> Admin {
         Admin {
-            listen: "127.0.0.1:8080".to_string(),
+            listen: Some("127.0.0.1:8080".to_string()),
             auth_token: auth_token.map(str::to_string),
             metrics: None,
             config_writable: false,

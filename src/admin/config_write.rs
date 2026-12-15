@@ -278,12 +278,18 @@ pub fn structural_warnings(old: &str, new: &str) -> Vec<String> {
 
     let listen = |t: &Yaml| t.get("admin").and_then(|a| a.get("listen")).cloned();
     if listen(&old) != listen(&new) {
-        out.push(format!(
-            "admin.listen changes to {}: after the reload this API answers there, not here",
-            listen(&new)
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_else(|| "(unset)".into())
-        ));
+        out.push(
+            match listen(&new).and_then(|v| v.as_str().map(String::from)) {
+                Some(to) => format!(
+                    "admin.listen changes to {to}: after the reload this API answers there, not here"
+                ),
+                // D-120: no port is a valid configuration, and the last thing
+                // this API will ever answer.
+                None => "admin.listen is removed: after the reload there is no admin port, \
+                         so this API stops answering. Only SIGHUP can reload from then on"
+                    .to_string(),
+            },
+        );
     }
 
     out
@@ -305,6 +311,11 @@ pub struct PatchBody {
     pub ops: Vec<patch::Op>,
     #[serde(default)]
     pub comment: Option<String>,
+}
+
+fn parse_ops(body: &str) -> Result<PatchBody, ApiError> {
+    serde_json::from_str(body)
+        .map_err(|e| ApiError::bad_request(format!("the body is not {{\"ops\": [...]}}: {e}")))
 }
 
 fn control(state: &AdminState) -> Result<&ReloadControl, ApiError> {
@@ -383,9 +394,7 @@ pub async fn validate(
         .is_some_and(|v| v.starts_with("application/json"));
 
     let (candidate_text, comments_lost) = if is_json {
-        let ops: PatchBody = serde_json::from_str(&body).map_err(|e| {
-            ApiError::bad_request(format!("the body is not {{\"ops\": [...]}}: {e}"))
-        })?;
+        let ops = parse_ops(&body)?;
         let text = patch::apply_to_text(&file_text, &ops.ops)
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         (text, true)
@@ -427,8 +436,11 @@ pub async fn patch(
     actor: Actor,
     Query(q): Query<WriteQuery>,
     headers: HeaderMap,
-    Json(body): Json<PatchBody>,
+    body: String,
 ) -> Result<Response, ApiError> {
+    // The body is parsed here rather than by axum's `Json`, whose rejections
+    // (415, 422) would answer before the checks above it and, as 422, would read
+    // as an invalid configuration. A malformed body is a 400, in its turn.
     if let Some(r) = writable(&state) {
         return Ok(r);
     }
@@ -438,6 +450,7 @@ pub async fn patch(
     if let Some(r) = if_match(&headers, &current) {
         return Ok(r);
     }
+    let body = parse_ops(&body)?;
     let candidate = patch::apply_to_text(&file_text, &body.ops)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let note = body.comment.or_else(|| comment(&headers));
@@ -694,6 +707,13 @@ ramp_groups:
         ] {
             assert!(w.contains(want), "missing {want:?} in:\n{w}");
         }
+    }
+
+    #[test]
+    fn removing_the_admin_port_says_the_api_goes_with_it() {
+        let new = OLD.replace("admin: { listen: 127.0.0.1:8080 }\n", "");
+        let w = structural_warnings(OLD, &new).join("\n");
+        assert!(w.contains("there is no admin port"), "{w}");
     }
 
     #[test]
