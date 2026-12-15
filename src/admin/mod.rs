@@ -28,6 +28,7 @@
 //! exhausts and says so — in the response, and at `WARN`.
 
 pub mod auth;
+pub mod config_api;
 pub mod dryrun;
 pub mod error;
 pub mod mutate;
@@ -68,6 +69,10 @@ pub struct AdminState {
     /// `dyn QuotaStore` and deliberately says nothing about connections; this is
     /// whichever backend the build has (D-084), reduced to its occupancy.
     pub db: Option<std::sync::Arc<dyn crate::db::PoolGauge>>,
+    /// D-119 — the process's reload handle, for `GET /config` and
+    /// `POST /reload`. `None` in tests that build a state without a file; both
+    /// endpoints then answer `503`.
+    pub reload: Option<crate::lifecycle::ReloadControl>,
 }
 
 impl AdminState {
@@ -115,6 +120,9 @@ pub fn router(state: AdminState) -> Router {
             post(mutate::allowance),
         )
         .route("/quota/reset", post(mutate::reset))
+        // -- D-119: the configuration file and its reload --------------
+        .route("/config", get(config_api::get_config))
+        .route("/reload", post(config_api::reload))
         // -- D-099: the pre-ramp paths, gone rather than aliased ---------
         .route("/routes", any(gone))
         .route("/routes/{*rest}", any(gone))

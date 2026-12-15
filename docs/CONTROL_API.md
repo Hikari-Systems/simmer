@@ -119,7 +119,7 @@ Rules:
 
 **Audit:** every write and reload is logged at INFO with the actor, which is the token's name, and with the comment, taken from the body's comment field or the X-Simmer-Comment header.
 
-### 3.3 Secret check (src/admin/secrets.rs)
+### 3.3 Secret check (src/config/secrets.rs)
 
 **Explicit paths:**
 - server.auth.users[].password_hash
@@ -233,12 +233,22 @@ Confirmed 2026-12-15. Finished the same day.
   - [x] a second request while one is pending is Busy
 - [x] the gate on both builds; docker compose up -d --build; a manual docker kill -s HUP; docker stop
 
-### Phase 2 — endpoints: read and reload, plus the secret check — **doing** (confirmed 2026-12-15)
-- [ ] GET /config (YAML, JSON, ETag and headers, 409 on a literal secret)
-- [ ] POST /reload (validate → 422, in progress → 409, else 202 written before the listener closes)
-- [ ] src/admin/secrets.rs and its heuristic-pinning test
-- [ ] extend D-055's no-"@" test to the new reads
-- [ ] tests/control_api.rs: 401s, 409 on a literal, 202 fully received before the port closes
+### Phase 2 — endpoints: read and reload, plus the secret check — **done**
+- [x] GET /config: YAML or JSON; ETag and headers; 409 for a literal secret, and 409 config_unparseable for a file that is not YAML
+- [x] POST /reload: validate, then 422 if invalid, 409 if a reload is in progress, otherwise 202 written before the listener closes
+- [x] src/config/secrets.rs, not src/admin/: the check is about the document and lifecycle needs it too. It comes with a test that pins the heuristic to the schema's field names, and a test that the shipped configs are clean.
+- [x] Startup and reload log a WARN for each literal secret path (in lifecycle::run, so first start, reload and rollback are all covered)
+- [x] AdminState.reload: Option<ReloadControl>; each endpoint returns 503 reload_unavailable without it
+- [x] tests/support/lifecycle.rs, shared by reload.rs and control_api.rs: the Harness and a raw HTTP client that reads to EOF
+- [x] tests/control_api.rs, 6 tests:
+  - 401s;
+  - the file byte for byte with its ETag, and file_differs_from_running after an edit;
+  - 409 without echoing the value;
+  - 202 in full and then applied;
+  - the admin port closed while draining;
+  - 422 with no restart
+- [—] **Dropped:** extending D-055's no-"@" test to /config. The file legitimately carries operator-written addresses (identity.envelope_from, sender rules). The rule is about **recipients**, and /config carries none.
+- [—] **Not tested over HTTP:** the 409 reload_in_progress answer. The window between the 202 and the listener closing is too short to hit reliably. The state machine behind it is tested directly (reload.rs, a_second_request_while_one_is_pending_is_refused_as_busy).
 
 ### Phase 3 — endpoints: writes, warnings and deployment — todo
 - [ ] admin.config_writable in the schema; its §4.2 rule; the manual examples
@@ -303,3 +313,13 @@ Newest last. One entry per sitting: what landed, the commit, what was verified, 
     - SQL Server: 1334 passed and 0 failed;
     - clippy is clean on both.
   - **For phase 4:** deny.toml's reason for ignoring unsafe-libyaml (RUSTSEC-2024-0449) says the config is "read once at startup". After D-119 it is also read on a reload, and in phase 3 a body arrives through the authenticated admin API. Update the wording so the reason is still true.
+- **2026-12-15** — **Phase 2 done.**
+  - **Verified:**
+    - **Postgres:** 1568 passed, 0 failed. **SQL Server:** 1346 passed, 0 failed.
+    - clippy, fmt and deny are clean on both builds.
+    - **Mutation check:** with the secret check skipped, the literal-secret test fails, and its failure message shows the password that would have been served.
+    - **Compose stack:**
+      - GET /config without a token gives 401; with the token, 200 YAML with the ETag and generation 1.
+      - POST /reload with X-Simmer-Comment gives 202 "restart initiated".
+      - GET /config?format=json then shows generation 2, outcome applied, requested_by default and drain_ms 0, and the container stays healthy.
+  - **Next:** phase 3, which starts with a short plan and Rick's confirmation.

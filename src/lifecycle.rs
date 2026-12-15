@@ -451,6 +451,16 @@ pub async fn run(process: Process, mut requests: Requests, first: Loaded) -> any
                 );
             }
         }
+        // D-119 — §4.2 accepts a literal secret, so startup and reload do too;
+        // the admin API will not serve or accept such a file, and says why.
+        if let Ok(paths) = config::secrets::literal_secrets(&current.text) {
+            for path in paths {
+                warn!(
+                    path = %path,
+                    "a likely secret holds a literal value rather than a ${{VAR}} reference;                      GET /config will refuse to serve this file (D-119)"
+                );
+            }
+        }
         process
             .control
             .started(number, &current, generation.addrs.clone(), outcome.take());
@@ -833,6 +843,7 @@ impl Generation {
             metrics: process.metrics.clone(),
             sessions: Some(Arc::clone(&sessions)),
             db: Some(Arc::clone(&backend.gauge)),
+            reload: Some(process.control.clone()),
         };
         let admin_listener = tokio::net::TcpListener::bind(&config.admin.listen)
             .await

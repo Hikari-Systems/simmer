@@ -135,6 +135,7 @@ fn state_from(pool: PgPool, cfg: Config) -> AdminState {
         metrics: None,
         sessions: None,
         db: None,
+        reload: None,
     }
 }
 
