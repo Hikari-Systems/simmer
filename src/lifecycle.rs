@@ -49,6 +49,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
+use crate::config::archive::Archive;
 use crate::config::{self, Config, LoadError};
 use crate::{admin, db, quota, relay, smtp};
 
@@ -220,6 +221,9 @@ pub enum Refused {
     Busy(Phase),
     /// The file failed §4.2.
     Invalid(Vec<String>),
+    /// D-122 — the running configuration, which the reload would replace, could
+    /// not be archived. Nothing was replaced.
+    BackupFailed(String),
 }
 
 /// A request to the generation loop.
@@ -248,8 +252,12 @@ struct Inner {
 
 struct Shared {
     public: ReloadState,
-    /// The text of the running configuration, for process-scope comparison.
+    /// The text of the running configuration, for process-scope comparison,
+    /// and what a reload archives before replacing it (D-122).
     running_text: Option<Arc<str>>,
+    /// D-122 — where the running generation's configuration says replaced
+    /// versions go.
+    archive: Option<Archive>,
     /// A request has been accepted and the loop has not finished acting on it.
     pending: bool,
 }
@@ -274,6 +282,7 @@ impl ReloadControl {
                         addrs: None,
                     },
                     running_text: None,
+                    archive: None,
                     pending: false,
                 }),
             }),
@@ -363,6 +372,40 @@ impl ReloadControl {
             .as_deref()
             .map(|old| config::reload::process_scope_changes(old, &candidate.text))
             .unwrap_or_default();
+        // D-122 — the running configuration is about to be replaced, so it is
+        // archived first, and a version that cannot be archived is not replaced.
+        // A write that preceded this reload has usually archived the same text
+        // already, and the archive does not record it twice.
+        if let (Some(text), Some(archive)) = (shared.running_text.clone(), shared.archive.clone()) {
+            match archive.record(&text, requested_at) {
+                Ok(recorded) => info!(
+                    archived = %recorded.path().display(),
+                    requested_by,
+                    "running configuration archived before reload (D-122)"
+                ),
+                Err(e) => {
+                    let message = format!(
+                        "the running configuration could not be archived in {}: {e}; nothing \
+                         was reloaded (D-122)",
+                        archive.dir().display()
+                    );
+                    error!(requested_by, archive = %archive.dir().display(), error = %e, "reload refused: {message}");
+                    crate::metrics::config_reload(Outcome::Rejected.as_str(), false);
+                    shared.public.reload = Some(ReloadOutcome {
+                        generation: None,
+                        requested_by: requested_by.to_string(),
+                        requested_at,
+                        outcome: Outcome::Rejected,
+                        error: Some(message.clone()),
+                        violations: Vec::new(),
+                        drain_ms: None,
+                        process_restart_required: Vec::new(),
+                    });
+                    return Err(Refused::BackupFailed(message));
+                }
+            }
+        }
+
         let accepted = Accepted {
             generation: shared.public.generation + 1,
             file_sha256: candidate.sha256.clone(),
@@ -415,6 +458,19 @@ impl ReloadControl {
             shared.public.reload = outcome;
         }
         shared.running_text = Some(Arc::clone(&loaded.text));
+        let archive = Archive::for_config(&self.inner.path, &loaded.config.admin);
+        // D-122 — said at start, so a refused change is not how an operator
+        // finds out that the archive cannot be written.
+        if let Err(e) = archive.probe() {
+            warn!(
+                archive = %archive.dir().display(),
+                error = %e,
+                "the configuration archive cannot be written: every reload and API write \
+                 will be refused until it can. Set admin.config_archive_dir to a writable \
+                 directory (D-122)"
+            );
+        }
+        shared.archive = Some(archive);
         shared.pending = false;
     }
 }
@@ -740,6 +796,9 @@ async fn sighup(control: ReloadControl) {
                 for v in &list {
                     error!(violation = %v, "the configuration file is invalid; nothing was reloaded");
                 }
+            }
+            Err(Refused::BackupFailed(message)) => {
+                error!("SIGHUP reload refused: {message}");
             }
         }
     }

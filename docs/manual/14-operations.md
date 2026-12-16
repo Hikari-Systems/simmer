@@ -179,7 +179,9 @@ docker compose -f docker-compose.yml -f test/compose/writable.yml up -d
 ```
 
 After the first start the volume holds whatever the API last wrote, plus the
-version before it as `simmer.yaml.prev`. `docker volume rm simmer_config` goes
+version before it as `simmer.yaml.prev`, and every version ever replaced in
+`simmer.yaml.archive/` (D-122) — which is why the archive's default place is
+beside the file. `docker volume rm simmer_config` goes
 back to the image's file. The volume holds no secret values, because the API
 refuses to write one.
 
@@ -213,6 +215,14 @@ Things that have caught people out:
   meaning: it now defaults to `false` and does what its name says. A
   configuration still using the old keys is refused with a message naming their
   replacement.
+
+- **From 0.15.0, every replaced configuration is archived, and a reload that
+  cannot archive is refused** (D-122). The archive defaults to
+  `<config file>.archive` beside the file. With the configuration baked into the
+  image or mounted read-only, that directory cannot be written, Simmer warns at
+  startup, and `POST /reload` and SIGHUP answer `config_backup_failed`. Set
+  `admin.config_archive_dir` to a writable volume, or put the file in one as
+  above.
 
 ## Removing Simmer at the end
 

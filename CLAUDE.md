@@ -190,7 +190,11 @@ nor can a `${VAR}`'s value. And **the configuration API never returns a secret
 value**: likely secrets must be `${VAR}` references (`config::secrets`), `GET
 /config` refuses a file holding a literal, and the diff is withheld when either
 side holds one — the first draft echoed a refused password in a `+` line. Anything
-new that returns configuration text goes through the same check.
+new that returns configuration text goes through the same check. And **every
+replaced configuration is archived before it is replaced** (D-122): a write
+archives the file, a reload the running text, and an archive that cannot be
+written refuses the change — never "warn and carry on", which is the one thing
+asked for that `.prev` alone could not promise.
 
 ## Build and run
 
@@ -431,6 +435,9 @@ src/config/reload.rs     which sections a reload cannot apply, compared on RAW t
 src/config/secrets.rs    D-119's likely-secret check. A test pins it to the schema's
                          field names: a new secret-looking field fails until decided
 src/config/patch.rs      PATCH's set/remove/append. JSON Pointer + `key=value` by name
+src/config/archive.rs    D-122 — every replaced configuration archived FIRST: a write's file,
+                         a reload's running text. A failed archive REFUSES the change.
+                         Write-only: nothing reads an entry back or serves it
 src/admin/config_api.rs  GET /config and POST /reload. The 202 precedes the close
 src/admin/config_write.rs  validate, PUT, PATCH, restore-previous: If-Match, secrets,
                          §4.2, atomic write + .prev. NO diff over a literal secret

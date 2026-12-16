@@ -3032,6 +3032,33 @@ fn an_admin_setting_without_a_port_is_refused_not_ignored() {
     assert!(load(&with_admin("admin:\n  metrics: false\n")).is_ok());
 }
 
+/// D-122 — the archive's two keys. Neither needs an admin port: SIGHUP
+/// reloads, and archives, without one.
+#[test]
+fn the_config_archive_settings_are_checked() {
+    let ok = with_admin(
+        "admin:\n  config_archive_dir: /var/lib/simmer/archive\n  config_archive_keep: 3\n",
+    );
+    let cfg = load(&ok).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(cfg.admin.config_archive_keep, Some(3));
+    assert!(
+        load(&with_admin(""))
+            .unwrap()
+            .admin
+            .config_archive_keep
+            .is_none(),
+        "default: no limit"
+    );
+    rejected_for(
+        &with_admin("admin:\n  config_archive_keep: 0\n"),
+        "admin.config_archive_keep",
+    );
+    rejected_for(
+        &with_admin("admin:\n  config_archive_dir: archive\n"),
+        "admin.config_archive_dir",
+    );
+}
+
 #[test]
 fn a_port_still_needs_a_token() {
     rejected_for(

@@ -203,6 +203,8 @@ admin:
   listen: "0.0.0.0:8080"
   auth_token: "${SIMMER_ADMIN_TOKEN}"
   config_writable: true                      # allow PUT/PATCH; default false
+  config_archive_dir: /var/lib/simmer/archive  # default: <config file>.archive
+  config_archive_keep: 100                   # default: keep every version
 ```
 
 | Request | Answers |
@@ -339,6 +341,7 @@ The checks run in this order, and the first to fail answers:
 | `400 literal_secret` | A likely secret is not a `${VAR}` reference |
 | `422 invalid_config` | The configuration is invalid; every problem is listed |
 | `409 reload_in_progress` | A reload is under way; nothing was written |
+| `500 config_backup_failed` | The version being replaced could not be archived; nothing was written |
 | `202` | Written and reloading, as for `POST /reload` |
 | `200` | Written, not reloaded, with `?reload=false`; `POST /reload` when ready |
 
@@ -357,7 +360,27 @@ first. The warnings never block anything:
 - a chain would be left with no route able to carry mail, so every message on it
   would be answered `451`.
 
-The previous version is kept as `<file>.prev`. `POST /config/restore-previous`
+### The archive
+
+Every configuration that is replaced is archived first — by a write, the file it
+replaces; by a reload, the running configuration it replaces, so a file edited by
+hand still has its previous version kept. Each version is one file in
+`admin.config_archive_dir` (default `<config file>.archive`, beside the file),
+named `<UTC timestamp>-<sha256 prefix>.yaml`, so `ls` lists them oldest first.
+`admin.config_archive_keep` keeps the newest N; without it, every version is
+kept. A write's answer names its entry in `archived`.
+
+**A change whose predecessor cannot be archived is refused**: `500
+config_backup_failed` from a write or `POST /reload` (SIGHUP logs it), with the
+file and the running configuration untouched. Simmer warns at startup when the
+directory cannot be written. In the shipped image, whose root filesystem is
+read-only, point `config_archive_dir` at a writable volume if the configuration
+file itself is not on one — otherwise every reload is refused.
+
+The archive is never served by the API: an outgoing file can hold a literal
+secret. Read it on the host.
+
+The previous version is also kept as `<file>.prev`. `POST /config/restore-previous`
 (with `If-Match`) puts it back through the same checks and reloads; `404
 no_previous` if nothing has been written yet. Every write is logged at `INFO`
 with the token's name, the comment (`X-Simmer-Comment`, or `comment` in a PATCH

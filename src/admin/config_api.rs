@@ -202,6 +202,12 @@ pub async fn reload(
             "a reload is already in progress; wait for the admin port to answer again",
             json!({ "state": phase }),
         )),
+        Err(Refused::BackupFailed(message)) => Ok(error_with(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config_backup_failed",
+            &message,
+            json!({}),
+        )),
         Err(Refused::Invalid(violations)) => {
             tracing::warn!(
                 actor = %actor,

@@ -53,6 +53,27 @@ impl World {
         simmer::admin::config_write::previous_path(&self.h.path)
     }
 
+    /// D-122 — every archived version, oldest first.
+    fn archived(&self) -> Vec<String> {
+        simmer::config::archive::Archive::new(
+            simmer::config::archive::default_dir(&self.h.path),
+            None,
+        )
+        .entries()
+        .unwrap()
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect()
+    }
+
+    /// Put a regular file where the archive directory goes, so no version can
+    /// be archived.
+    fn block_archive(&self) {
+        let dir = simmer::config::archive::default_dir(&self.h.path);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(&dir, "in the way").unwrap();
+    }
+
     /// The same document with a different envelope sender.
     fn with_envelope(&self, envelope: &str) -> String {
         writable(&config(self.down.addr, self.smtp, self.admin, envelope))
@@ -357,6 +378,174 @@ async fn restore_previous_undoes_the_last_write() {
     assert_eq!(r.status, 202, "{r:?}");
     w.h.running(3).await;
     assert_eq!(w.file(), original);
+    assert_eq!(w.mail_from().await.as_deref(), Some("old@example.com"));
+    w.h.stop().await;
+}
+
+/// Whatever path changes the file — PUT with or without a restart, PATCH, or
+/// restore-previous itself — the version it replaced is in `<file>.prev`
+/// before the response arrives, byte for byte. So every change, including an
+/// undo, can be undone.
+#[tokio::test]
+async fn every_write_records_the_version_it_replaces() {
+    let w = World::start(true).await;
+    assert!(!w.prev().exists(), "nothing replaced yet");
+
+    // PUT without a restart.
+    let v1 = w.file();
+    let v2 = w.with_envelope("two@example.com");
+    let r = w.put(&v2, Some(&w.etag()), "?reload=false").await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(w.file(), v2);
+    assert_eq!(
+        std::fs::read_to_string(w.prev()).unwrap(),
+        v1,
+        "PUT ?reload=false"
+    );
+
+    // PATCH, which re-serialises the document and restarts.
+    let r = w
+        .patch(
+            serde_json::json!([{
+                "op": "set",
+                "path": "/ramps/main/routes/name=only/identity/envelope_from",
+                "value": "three@example.com"
+            }]),
+            &w.etag(),
+        )
+        .await;
+    assert_eq!(r.status, 202, "{r:?}");
+    w.h.running(2).await;
+    let v3 = w.file();
+    assert!(v3.contains("three@example.com"));
+    assert_eq!(std::fs::read_to_string(w.prev()).unwrap(), v2, "PATCH");
+
+    // PUT with a restart.
+    let v4 = w.with_envelope("four@example.com");
+    let r = w.put(&v4, Some(&w.etag()), "").await;
+    assert_eq!(r.status, 202, "{r:?}");
+    w.h.running(3).await;
+    assert_eq!(w.file(), v4);
+    assert_eq!(std::fs::read_to_string(w.prev()).unwrap(), v3, "PUT");
+
+    // restore-previous puts v3 back, and keeps the v4 it replaced.
+    let r = http_with(
+        w.h.admin,
+        "POST",
+        "/config/restore-previous",
+        Some(TOKEN),
+        &[("If-Match", &w.etag())],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 202, "{r:?}");
+    w.h.running(4).await;
+    assert_eq!(w.file(), v3);
+    assert_eq!(
+        std::fs::read_to_string(w.prev()).unwrap(),
+        v4,
+        "restore-previous"
+    );
+    assert_eq!(w.mail_from().await.as_deref(), Some("three@example.com"));
+
+    // A refused write replaces nothing, so it records nothing.
+    let r = w
+        .put(&w.with_envelope("five@example.com"), Some("stale"), "")
+        .await;
+    assert_eq!(r.status, 412, "{r:?}");
+    assert_eq!(w.file(), v3);
+    assert_eq!(std::fs::read_to_string(w.prev()).unwrap(), v4);
+    w.h.stop().await;
+}
+
+/// D-122 — three changes, three archived versions: what each change replaced,
+/// byte for byte, oldest first. A write's own reload replaces the same text the
+/// write already archived, and adds nothing.
+#[tokio::test]
+async fn three_changes_archive_three_versions() {
+    let w = World::start(true).await;
+    assert!(w.archived().is_empty());
+
+    let v1 = w.file();
+    let v2 = w.with_envelope("two@example.com");
+    let r = w.put(&v2, Some(&w.etag()), "").await;
+    assert_eq!(r.status, 202, "{r:?}");
+    assert!(
+        r.json()["archived"]
+            .as_str()
+            .is_some_and(|n| n.ends_with(".yaml")),
+        "{r:?}"
+    );
+    w.h.running(2).await;
+
+    let r = w
+        .patch(
+            serde_json::json!([{
+                "op": "set",
+                "path": "/ramps/main/routes/name=only/identity/envelope_from",
+                "value": "three@example.com"
+            }]),
+            &w.etag(),
+        )
+        .await;
+    assert_eq!(r.status, 202, "{r:?}");
+    w.h.running(3).await;
+    let v3 = w.file();
+
+    let r = w
+        .put(&w.with_envelope("four@example.com"), Some(&w.etag()), "")
+        .await;
+    assert_eq!(r.status, 202, "{r:?}");
+    w.h.running(4).await;
+
+    assert_eq!(w.archived(), vec![v1, v2, v3]);
+    w.h.stop().await;
+}
+
+/// D-122 — `admin.config_archive_keep` keeps the newest N and drops the rest.
+#[tokio::test]
+async fn the_archive_keeps_only_as_many_versions_as_configured() {
+    let w = World::start(true).await;
+    let keep2 =
+        |yaml: String| yaml.replace(WRITABLE, &format!("{WRITABLE}  config_archive_keep: 2\n"));
+    let mut versions = vec![w.file()];
+    for (i, who) in ["a@example.com", "b@example.com", "c@example.com"]
+        .iter()
+        .enumerate()
+    {
+        let next = keep2(w.with_envelope(who));
+        let r = w.put(&next, Some(&w.etag()), "").await;
+        assert_eq!(r.status, 202, "{r:?}");
+        w.h.running(i as u64 + 2).await;
+        versions.push(next);
+    }
+    // Four versions replaced three times; the last two replaced are kept.
+    assert_eq!(w.archived(), versions[1..3].to_vec());
+    w.h.stop().await;
+}
+
+/// D-122 — a version that cannot be archived is not replaced: the write is
+/// refused before the file changes, and nothing restarts.
+#[tokio::test]
+async fn a_write_whose_backup_fails_is_refused_and_changes_nothing() {
+    let w = World::start(true).await;
+    w.block_archive();
+    let before = w.file();
+
+    let r = w
+        .put(&w.with_envelope("new@example.com"), Some(&w.etag()), "")
+        .await;
+    assert_eq!(r.status, 500, "{r:?}");
+    let j = r.json();
+    assert_eq!(j["error"], "config_backup_failed", "{j}");
+    assert_eq!(j["written"], false);
+
+    assert_eq!(w.file(), before, "the file is byte-for-byte as it was");
+    assert!(!w.prev().exists());
+    let j = http(w.h.admin, "GET", "/config?format=json", Some(TOKEN), "")
+        .await
+        .json();
+    assert_eq!(j["generation"], 1, "nothing restarted");
     assert_eq!(w.mail_from().await.as_deref(), Some("old@example.com"));
     w.h.stop().await;
 }

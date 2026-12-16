@@ -122,6 +122,8 @@ mod tests {
             auth_token: auth_token.map(str::to_string),
             metrics: None,
             config_writable: false,
+            config_archive_dir: None,
+            config_archive_keep: None,
             tokens: tokens
                 .iter()
                 .map(|(name, token)| AdminToken {

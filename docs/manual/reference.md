@@ -70,6 +70,8 @@ must be present; the rest show their default. Durations are written `30s`, `5m`,
 | `metrics.enabled` | bool | required in the map form | |
 | `metrics.idle_timeout` | duration | `24h` | At least `1m` |
 | `config_writable` | bool | `false` | Lets `PUT`/`PATCH /config` change the file (D-119) |
+| `config_archive_dir` | absolute path | `<config file>.archive` | Where every replaced configuration is archived. Must be writable: a change that cannot be archived is refused (D-122) |
+| `config_archive_keep` | integer | no limit | Keep the newest N archived versions; at least 1 |
 
 ## `logging`
 

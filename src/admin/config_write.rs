@@ -13,7 +13,9 @@
 //!    violation. The same function startup and every reload call, so the API
 //!    cannot accept what a restart would refuse.
 //! 5. The file is written atomically — a temporary file beside it, fsync,
-//!    rename — keeping the previous version as `<file>.prev`.
+//!    rename. Before the rename the version being replaced is archived
+//!    (D-122, [`crate::config::archive`]) and kept as `<file>.prev`; if
+//!    either fails, nothing is written — `500 config_backup_failed`.
 //! 6. A reload, unless `?reload=false` — `202 restart initiated`.
 //!
 //! Every answer that gets as far as step 3 carries a unified diff, the
@@ -31,10 +33,13 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_yaml_ng::Value as Yaml;
 
+use chrono::Utc;
+
 use super::auth::Actor;
 use super::config_api::{comment, error_with};
 use super::error::ApiError;
 use super::AdminState;
+use crate::config::archive::{Archive, Recorded};
 use crate::config::{patch, reload, secrets, Config};
 use crate::lifecycle::{self, Loaded, Refused, ReloadControl};
 
@@ -553,7 +558,9 @@ async fn write_then_reload(
 
     let path = control.path().to_path_buf();
     let text = candidate.text.to_string();
-    let written = tokio::task::spawn_blocking(move || write_atomically(&path, &text))
+    let archive = Archive::for_config(control.path(), &state.config().admin);
+    let archive_dir = archive.dir().to_path_buf();
+    let written = tokio::task::spawn_blocking(move || write_atomically(&path, &text, &archive))
         .await
         .map_err(|e| {
             ApiError::new(
@@ -562,13 +569,40 @@ async fn write_then_reload(
                 e.to_string(),
             )
         })?;
-    if let Err(e) = written {
-        tracing::error!(error = %e, action, "could not write the configuration file (D-119)");
-        return Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "config_write_failed",
-            format!("writing {}: {e}", control.path().display()),
-        ));
+    let archived = match written {
+        Ok(archived) => archived,
+        Err(WriteFailure::Backup(e)) => {
+            tracing::error!(
+                error = %e,
+                action,
+                archive = %archive_dir.display(),
+                "could not archive the configuration being replaced; nothing was written (D-122)"
+            );
+            return Ok(with_report(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_backup_failed",
+                &format!(
+                    "the version being replaced could not be archived in {}: {e}. Nothing was \
+                     written and nothing restarted (D-122)",
+                    archive_dir.display()
+                ),
+                report,
+            ));
+        }
+        Err(WriteFailure::Write(e)) => {
+            tracing::error!(error = %e, action, "could not write the configuration file (D-119)");
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_write_failed",
+                format!("writing {}: {e}", control.path().display()),
+            ));
+        }
+    };
+    if let Some(entry) = &archived {
+        report["archived"] = json!(entry
+            .path()
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string()));
     }
     tracing::info!(
         actor = %actor,
@@ -576,6 +610,7 @@ async fn write_then_reload(
         comment = note.as_deref().unwrap_or(""),
         from = %lifecycle::sha256_hex(file_text.as_bytes()),
         to = %candidate.sha256,
+        archived = archived.as_ref().map(|a| a.path().display().to_string()).unwrap_or_default(),
         warnings = evaluation.warnings.len(),
         "configuration file written (D-119)"
     );
@@ -605,6 +640,15 @@ async fn write_then_reload(
                 report,
             ))
         }
+        Err(Refused::BackupFailed(message)) => Ok(with_report(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config_backup_failed",
+            &format!(
+                "the file WAS written (and the version it replaced archived), but the running \
+                 configuration could not be archived, so nothing was restarted: {message}"
+            ),
+            report,
+        )),
         Err(Refused::Invalid(violations)) => {
             report["violations"] = json!(violations);
             Ok(with_report(
@@ -627,36 +671,58 @@ fn with_report(
     error_with(status, code, message, report)
 }
 
+/// Why a write did not happen. Either way the file is exactly as it was.
+#[derive(Debug)]
+enum WriteFailure {
+    /// The version being replaced could not be archived (D-122) or copied to
+    /// `.prev`. Refused before the rename.
+    Backup(std::io::Error),
+    Write(std::io::Error),
+}
+
 /// A temporary file in the same directory, fsync, then rename — so a reader
-/// (or a crash) sees the old file or the new one, never half of either. The
-/// previous version is copied to `<file>.prev` first, for
-/// `POST /config/restore-previous`.
-fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+/// (or a crash) sees the old file or the new one, never half of either. Before
+/// the rename, the version being replaced is archived (D-122) and copied to
+/// `<file>.prev` for `POST /config/restore-previous`; if either fails, nothing
+/// is replaced. Returns the archive entry, or `None` when there was no file.
+fn write_atomically(
+    path: &Path,
+    text: &str,
+    archive: &Archive,
+) -> Result<Option<Recorded>, WriteFailure> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => PathBuf::from("."),
     };
     let name = path
         .file_name()
-        .ok_or_else(|| std::io::Error::other("the configuration path names no file"))?
+        .ok_or_else(|| {
+            WriteFailure::Write(std::io::Error::other(
+                "the configuration path names no file",
+            ))
+        })?
         .to_string_lossy()
         .to_string();
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
 
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
+        use WriteFailure::{Backup, Write};
+        let mut f = std::fs::File::create(&tmp).map_err(Write)?;
+        f.write_all(text.as_bytes()).map_err(Write)?;
+        f.sync_all().map_err(Write)?;
         drop(f);
+        let mut archived = None;
         if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
-            std::fs::copy(path, previous_path(path))?;
+            std::fs::set_permissions(&tmp, meta.permissions()).map_err(Write)?;
+            let replaced = std::fs::read_to_string(path).map_err(Backup)?;
+            archived = Some(archive.record(&replaced, Utc::now()).map_err(Backup)?);
+            std::fs::copy(path, previous_path(path)).map_err(Backup)?;
         }
-        std::fs::rename(&tmp, path)?;
+        std::fs::rename(&tmp, path).map_err(Write)?;
         if let Ok(d) = std::fs::File::open(&dir) {
             let _ = d.sync_all();
         }
-        Ok(())
+        Ok(archived)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -732,7 +798,8 @@ ramp_groups:
         std::fs::write(&path, "old\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
 
-        write_atomically(&path, "new\n").unwrap();
+        let archive = Archive::new(dir.path().join("archive"), None);
+        write_atomically(&path, "new\n", &archive).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
         assert_eq!(
             std::fs::read_to_string(previous_path(&path)).unwrap(),
@@ -741,6 +808,68 @@ ramp_groups:
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o640
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temporary file is left behind");
+    }
+
+    #[test]
+    fn each_write_archives_and_keeps_exactly_the_version_it_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("simmer.yaml");
+        let archive = Archive::new(dir.path().join("archive"), None);
+        let archived = |a: &Archive| -> Vec<String> {
+            a.entries()
+                .unwrap()
+                .iter()
+                .map(|p| std::fs::read_to_string(p).unwrap())
+                .collect()
+        };
+
+        // The first write has nothing to replace, so it records nothing.
+        assert!(write_atomically(&path, "one\n", &archive)
+            .unwrap()
+            .is_none());
+        assert!(!previous_path(&path).exists());
+        assert!(archived(&archive).is_empty());
+
+        for (before, after) in [
+            ("one\n", "two\n"),
+            ("two\n", "three\n"),
+            ("three\n", "four\n"),
+        ] {
+            let entry = write_atomically(&path, after, &archive).unwrap().unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+            assert_eq!(
+                std::fs::read_to_string(previous_path(&path)).unwrap(),
+                before
+            );
+            assert_eq!(std::fs::read_to_string(entry.path()).unwrap(), before);
+        }
+        // Three changes, three versions archived, oldest first.
+        assert_eq!(archived(&archive), vec!["one\n", "two\n", "three\n"]);
+    }
+
+    #[test]
+    fn a_version_that_cannot_be_archived_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("simmer.yaml");
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::write(previous_path(&path), "older\n").unwrap();
+        // A regular file where the archive directory should be.
+        let blocked = dir.path().join("archive");
+        std::fs::write(&blocked, "in the way").unwrap();
+
+        let r = write_atomically(&path, "new\n", &Archive::new(&blocked, None));
+        assert!(matches!(r, Err(WriteFailure::Backup(_))), "{r:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
+        assert_eq!(
+            std::fs::read_to_string(previous_path(&path)).unwrap(),
+            "older\n"
         );
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()

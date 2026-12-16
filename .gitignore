@@ -1,4 +1,8 @@
 /target
 
+# D-122's configuration archive, which defaults to <config file>.archive beside
+# the file: a local run against simmer.yaml writes one here.
+*.archive/
+
 # Windows/WSL copy artefacts.
 *:Zone.Identifier

@@ -1789,6 +1789,14 @@ chain the change would leave with no eligible route (§10.3), a ramp, route or r
 added or removed (state is kept by name, so a rename starts its ramp again), the admin port
 moving, and a section that needs a process restart. *(Added. See `DECISIONS.md` D-119.)*
 
+**Every replaced configuration is archived first.** Before a write replaces the file, the
+file is archived; before a reload replaces the running configuration, its text is archived
+— which keeps the version a hand edit overwrote. One entry per version, in
+`admin.config_archive_dir` (default `<config file>.archive`), the newest
+`admin.config_archive_keep` kept (default all). A version that cannot be archived is not
+replaced: the write or reload is refused (`500 config_backup_failed`) and nothing changes.
+Nothing serves an entry back. *(Added 2026-12-16. See `DECISIONS.md` D-122.)*
+
 ---
 
 ## 10. Failure semantics

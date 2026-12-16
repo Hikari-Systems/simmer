@@ -173,6 +173,7 @@ pub fn validate(cfg: &Config) -> ViolationList {
     check_auth(cfg, &mut v);
     check_admin_tokens(cfg, &mut v);
     check_admin_metrics(cfg, &mut v);
+    check_admin_archive(cfg, &mut v);
     check_ramps(cfg, &mut v);
     check_ramp_groups(cfg, &mut v);
     check_link_proxy(cfg, &mut v);
@@ -1329,6 +1330,29 @@ fn check_admin_metrics(cfg: &Config, v: &mut ViolationList) {
                  counter on a quiet route would vanish and reappear from zero between scrapes"
             ),
         );
+    }
+}
+
+/// §4.2 for D-122's archive. Not tied to `admin.listen`: SIGHUP reloads, and
+/// archives, with no admin port at all.
+fn check_admin_archive(cfg: &Config, v: &mut ViolationList) {
+    if cfg.admin.config_archive_keep == Some(0) {
+        v.push(
+            "admin.config_archive_keep",
+            "is 0, which would archive nothing; set at least 1, or remove it to keep every \
+             version (D-122)",
+        );
+    }
+    if let Some(dir) = &cfg.admin.config_archive_dir {
+        if !std::path::Path::new(dir.trim()).is_absolute() {
+            v.push(
+                "admin.config_archive_dir",
+                format!(
+                    "'{dir}' must be an absolute path; remove it to archive beside the \
+                     configuration file (D-122)"
+                ),
+            );
+        }
     }
 }
 

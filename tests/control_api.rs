@@ -168,6 +168,70 @@ async fn post_reload_closes_the_admin_port_while_it_drains() {
     h.stop().await;
 }
 
+fn archived(h: &Harness) -> Vec<String> {
+    simmer::config::archive::Archive::new(simmer::config::archive::default_dir(&h.path), None)
+        .entries()
+        .unwrap()
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect()
+}
+
+/// D-122 — a file edited outside Simmer has already overwritten its previous
+/// version on disk; the reload archives the running configuration it replaces,
+/// which only the process still holds. Twice edited, twice reloaded: both
+/// outgoing versions are archived.
+#[tokio::test]
+async fn post_reload_archives_the_running_configuration_it_replaces() {
+    let (down, h, smtp, admin) = harness().await;
+    let v1 = std::fs::read_to_string(&h.path).unwrap();
+    let v2 = config(down.addr, smtp, admin, "two@example.com");
+    let v3 = config(down.addr, smtp, admin, "three@example.com");
+
+    h.rewrite(&v2);
+    let r = http(h.admin, "POST", "/reload", Some(TOKEN), "").await;
+    assert_eq!(r.status, 202, "{r:?}");
+    h.running(2).await;
+    assert_eq!(archived(&h), vec![v1.clone()]);
+
+    h.rewrite(&v3);
+    let r = http(h.admin, "POST", "/reload", Some(TOKEN), "").await;
+    assert_eq!(r.status, 202, "{r:?}");
+    h.running(3).await;
+    assert_eq!(archived(&h), vec![v1, v2]);
+    h.stop().await;
+}
+
+/// D-122 — and when the running configuration cannot be archived, the reload
+/// is refused: the old generation keeps running.
+#[tokio::test]
+async fn post_reload_whose_backup_fails_is_refused_and_nothing_restarts() {
+    let (down, h, smtp, admin) = harness().await;
+    let archive = simmer::config::archive::default_dir(&h.path);
+    let _ = std::fs::remove_dir_all(&archive);
+    std::fs::write(&archive, "in the way").unwrap();
+    h.rewrite(&config(down.addr, smtp, admin, "new@example.com"));
+
+    let r = http(h.admin, "POST", "/reload", Some(TOKEN), "").await;
+    assert_eq!(r.status, 500, "{r:?}");
+    assert_eq!(r.json()["error"], "config_backup_failed");
+
+    let j = http(h.admin, "GET", "/config?format=json", Some(TOKEN), "")
+        .await
+        .json();
+    assert_eq!(j["generation"], 1, "nothing restarted");
+    assert_eq!(j["reload"]["outcome"], "rejected");
+    assert!(
+        j["reload"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("could not be archived"),
+        "{j}"
+    );
+    h.send().await;
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn post_reload_of_an_invalid_file_is_422_and_nothing_restarts() {
     let (_down, h, _, _) = harness().await;

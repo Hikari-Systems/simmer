@@ -5990,6 +5990,57 @@ A gauge labelled with the hash was considered and dropped. The Prometheus
 exporter would hold a series for every hash ever loaded, for the life of the
 process, and the events already carry the hash.
 
+### D-122 — Every replaced configuration is archived first, or not replaced (§9.7)
+
+Asked for directly by the spec's author, 2026-12-16: "when a change happens to the
+config … we always have a record written of what the config being replaced was",
+"3 changes stores 3 versions", and "if writing the backup version fails, a config
+change should be rejected". D-119's single `<file>.prev` met none of the three: it
+kept one version, overwrote it on every write, and a reload of a file edited by
+hand recorded nothing at all.
+
+**What is archived, and when.** At the point of replacement, before anything is
+replaced:
+
+- an API write (`PUT`, `PATCH`, `restore-previous`) archives **the file** it is
+  about to rename over;
+- a reload (`POST /reload`, SIGHUP) archives **the running configuration's text**,
+  after validating the candidate and before accepting it. That is the case `.prev`
+  never covered: a file edited outside Simmer has already overwritten its
+  predecessor on disk, and only the process still holds it.
+
+A write followed by its own reload replaces the same text twice; an archive whose
+newest entry already holds exactly that text adds nothing, so three changes are
+three entries. A version that comes back later (an undo) is archived again.
+
+**Where.** `admin.config_archive_dir`, default `<config file>.archive` beside the
+file. One file per version, `<UTC timestamp>-<sha256 prefix>.yaml`, `0600` in a
+`0700` directory, written to a temporary name, fsynced, renamed and the directory
+fsynced before the change goes ahead. Names always sort after the newest entry —
+a sequence number is appended when the clock would not — so a listing is oldest
+first. `.prev` stays, unchanged, for `restore-previous`.
+
+**How many.** `admin.config_archive_keep: N` keeps the newest N, pruned after the
+new entry is safe; a failure to prune is a `WARN`, because the version asked for
+was archived. Default: no limit. 0 is refused by §4.2 — it would archive nothing.
+
+**A failed archive refuses the change.** A write answers `500
+config_backup_failed` and the file, `.prev` and the running generation are as
+they were; a reload answers the same (SIGHUP logs it) and is recorded as
+`rejected` with the error. Startup **warns** when the archive directory cannot be
+written, so a refused change is not how an operator finds out.
+
+**The consequence worth knowing.** The shipped image's root filesystem is
+read-only, and the default archive directory sits beside the configuration file.
+A container whose file is baked into the image, or mounted read-only, will have
+its reloads refused until `admin.config_archive_dir` names a writable mount. That
+is the rule as asked for — a change whose predecessor cannot be kept is refused —
+and the startup warning says what to set.
+
+**Not a read path.** Nothing in Simmer reads an entry back and no endpoint serves
+one. An outgoing file may hold a literal secret (§4.2 accepts one, and a hand edit
+can add one), which is also why the entries are private.
+
 ## Still open — to settle at the start of the phase that needs them
 
 Raised during planning, defaulted as described, and worth an explicit call before

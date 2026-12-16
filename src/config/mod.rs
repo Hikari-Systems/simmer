@@ -10,6 +10,7 @@
 //! exceed a limit, "the limit you set was ignored" is the worst failure mode
 //! available.
 
+pub mod archive;
 pub mod duration;
 pub mod interpolate;
 pub mod patch;
@@ -664,6 +665,16 @@ pub struct Admin {
     /// nothing can write to it through the API.
     #[serde(default)]
     pub config_writable: bool,
+    /// D-122 — where every replaced configuration is archived before it is
+    /// replaced, by an API write or a reload. Default: `<config file>.archive`
+    /// beside the file. It must be writable: a version that cannot be archived
+    /// is a change refused.
+    #[serde(default)]
+    pub config_archive_dir: Option<String>,
+    /// D-122 — how many archived versions to keep, oldest pruned first.
+    /// Default: no limit.
+    #[serde(default)]
+    pub config_archive_keep: Option<usize>,
 }
 
 /// D-093's `admin.metrics`: `true`, `false`, or
@@ -799,6 +810,9 @@ impl fmt::Debug for Admin {
             .field("auth_token", &"<redacted>")
             .field("tokens", &self.tokens)
             .field("metrics", &self.metrics)
+            .field("config_writable", &self.config_writable)
+            .field("config_archive_dir", &self.config_archive_dir)
+            .field("config_archive_keep", &self.config_archive_keep)
             .finish()
     }
 }
