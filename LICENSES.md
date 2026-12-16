@@ -566,6 +566,18 @@ exporter is what reports a failed export on stdout.
 but it pins OpenTelemetry 0.31, which would put two OpenTelemetry versions in
 the graph. `src/telemetry/metrics.rs` is the replacement.
 
+## 11. D-119 — the configuration API's diff
+
+Checked against crates.io 2026-12-15. `cargo deny check` passes for both
+feature sets.
+
+| Crate | Version | Licence | Why |
+|---|---|---|---|
+| `similar` | 3.3.0 | Apache-2.0 | the unified diff `POST /config/validate`, `PUT` and `PATCH /config` return |
+
+It has `default-features = false` and only `text`: line diffs and the unified
+format. It brings no dependencies of its own, so nothing else enters the graph.
+
 ## How to re-check
 
 `cargo-deny` is the gate in CI:

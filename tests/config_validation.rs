@@ -2978,3 +2978,64 @@ fn a_ramp_group_whose_ramps_have_no_warming_route_is_warned_about() {
         "{warnings:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// D-120 — the admin port is off unless admin.listen is set
+// ---------------------------------------------------------------------------
+
+const ADMIN_BLOCK: &str = "admin:\n  listen: \"127.0.0.1:8080\"\n  auth_token: \"tok\"\n";
+
+fn with_admin(block: &str) -> String {
+    assert!(BASE.contains(ADMIN_BLOCK));
+    BASE.replace(ADMIN_BLOCK, block)
+}
+
+#[test]
+fn no_admin_block_means_no_admin_port_and_is_valid() {
+    for yaml in [with_admin(""), with_admin("admin: {}\n")] {
+        let cfg = load(&yaml).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!cfg.admin.enabled());
+        assert_eq!(cfg.admin.listen_addr(), None);
+        // D-093's "/metrics is off" warning is about a port that does not exist.
+        assert!(
+            !config::validate::warnings(&cfg)
+                .iter()
+                .any(|w| w.path == "admin.metrics"),
+            "no metrics warning without a port"
+        );
+    }
+}
+
+#[test]
+fn an_admin_setting_without_a_port_is_refused_not_ignored() {
+    for (block, path) in [
+        ("admin:\n  auth_token: \"tok\"\n", "admin.auth_token"),
+        (
+            "admin:\n  tokens: [{ name: a, token: \"0123456789abcdef\" }]\n",
+            "admin.tokens",
+        ),
+        ("admin:\n  metrics: true\n", "admin.metrics"),
+        ("admin:\n  config_writable: true\n", "admin.config_writable"),
+    ] {
+        match load(&with_admin(block)) {
+            Err(LoadError::Invalid(v)) => {
+                let all = v.to_string();
+                assert!(
+                    all.contains(path) && all.contains("admin.listen is not"),
+                    "{block}: {all}"
+                );
+            }
+            other => panic!("{block}: expected a violation, got {:?}", other.map(|_| ())),
+        }
+    }
+    // Saying metrics are off, with no port, is harmless and accepted.
+    assert!(load(&with_admin("admin:\n  metrics: false\n")).is_ok());
+}
+
+#[test]
+fn a_port_still_needs_a_token() {
+    rejected_for(
+        &with_admin("admin:\n  listen: \"127.0.0.1:8080\"\n"),
+        "no admin credential",
+    );
+}

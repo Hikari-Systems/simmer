@@ -191,7 +191,7 @@ pub fn warnings(cfg: &Config) -> Vec<Warning> {
     // mention it is most likely one from before, whose scrapes and alerts have
     // just stopped — and a clean startup would say nothing about it. `false`
     // is a choice, and silences this.
-    if cfg.admin.metrics.is_none() {
+    if cfg.admin.enabled() && cfg.admin.metrics.is_none() {
         out.push(Warning {
             path: "admin.metrics".to_string(),
             message: "is not set, so /metrics is off and answers 404 — the default since \
@@ -749,11 +749,13 @@ fn check_listeners(cfg: &Config, v: &mut ViolationList) {
         }
     }
 
-    if cfg.admin.listen.parse::<SocketAddr>().is_err() {
-        v.push(
-            "admin.listen",
-            format!("'{}' is not a valid host:port address", cfg.admin.listen),
-        );
+    if let Some(listen) = &cfg.admin.listen {
+        if listen.parse::<SocketAddr>().is_err() {
+            v.push(
+                "admin.listen",
+                format!("'{listen}' is not a valid host:port address"),
+            );
+        }
     }
     if cfg.server.max_concurrent_sessions == 0 {
         v.push("server.max_concurrent_sessions", "must be at least 1");
@@ -816,7 +818,7 @@ fn check_link_proxy(cfg: &Config, v: &mut ViolationList) {
                     format!("'{addr}' duplicates server.listeners[{i}]"),
                 );
             }
-            if cfg.admin.listen.parse::<SocketAddr>().ok() == Some(addr) {
+            if cfg.admin.listen_addr() == Some(addr) {
                 v.push(
                     "link_proxy.listen",
                     format!("'{addr}' duplicates admin.listen"),
@@ -1331,6 +1333,26 @@ fn check_admin_metrics(cfg: &Config, v: &mut ViolationList) {
 }
 
 fn check_admin_tokens(cfg: &Config, v: &mut ViolationList) {
+    // D-120 — no port, no API: a key that configures it would do nothing, and
+    // a key that silently does nothing is refused (the D-114 precedent).
+    if !cfg.admin.enabled() {
+        let orphan = "is set, but admin.listen is not, so there is no admin port for it \
+                      to apply to (D-120). Set admin.listen, or remove this";
+        if cfg.admin.auth_token.is_some() {
+            v.push("admin.auth_token", orphan);
+        }
+        if !cfg.admin.tokens.is_empty() {
+            v.push("admin.tokens", orphan);
+        }
+        if cfg.admin.metrics().enabled {
+            v.push("admin.metrics", orphan);
+        }
+        if cfg.admin.config_writable {
+            v.push("admin.config_writable", orphan);
+        }
+        return;
+    }
+
     let credentials = cfg.admin.credentials();
 
     if credentials.is_empty() {

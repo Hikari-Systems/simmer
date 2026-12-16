@@ -12,6 +12,9 @@
 
 pub mod duration;
 pub mod interpolate;
+pub mod patch;
+pub mod reload;
+pub mod secrets;
 pub mod validate;
 
 use std::collections::BTreeMap;
@@ -32,6 +35,8 @@ pub use validate::{Violation, ViolationList};
 pub struct Config {
     pub server: Server,
     pub database: Database,
+    /// D-120 — absent, or with no `listen`, there is no admin port at all.
+    #[serde(default)]
     pub admin: Admin,
     #[serde(default)]
     pub logging: Logging,
@@ -623,10 +628,14 @@ impl fmt::Debug for Database {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Admin {
-    pub listen: String,
+    /// D-120 — the admin port is **off** unless this is set: no listener, no
+    /// §9 API, no `/metrics`, no `/config`. The container's health probe reads
+    /// a heartbeat file, so it does not need this port.
+    #[serde(default)]
+    pub listen: Option<String>,
     /// §4.1's single shared token. Still the ordinary spelling, and still what
     /// the example configuration uses; it is the token named
     /// [`Admin::DEFAULT_TOKEN_NAME`].
@@ -649,6 +658,12 @@ pub struct Admin {
     /// meant it. Read it through [`Admin::metrics`].
     #[serde(default)]
     pub metrics: Option<Metrics>,
+    /// D-119 — whether `PUT`/`PATCH /config` and `POST /config/restore-previous`
+    /// may rewrite the configuration file. Off by default: an instance whose
+    /// file is baked into a read-only image can still be read and reloaded, and
+    /// nothing can write to it through the API.
+    #[serde(default)]
+    pub config_writable: bool,
 }
 
 /// D-093's `admin.metrics`: `true`, `false`, or
@@ -738,6 +753,16 @@ impl fmt::Debug for AdminToken {
 }
 
 impl Admin {
+    /// Whether there is an admin port at all (D-120).
+    pub fn enabled(&self) -> bool {
+        self.listen.is_some()
+    }
+
+    /// `admin.listen` parsed, when it is set and valid.
+    pub fn listen_addr(&self) -> Option<std::net::SocketAddr> {
+        self.listen.as_deref().and_then(|l| l.parse().ok())
+    }
+
     /// `admin.metrics` as configured, or the default — off — when it is not set.
     pub fn metrics(&self) -> Metrics {
         self.metrics.unwrap_or_default()

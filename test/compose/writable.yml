@@ -1,0 +1,45 @@
+# D-119 — the admin API may rewrite the configuration file. Layer it onto the
+# local stack:
+#
+#   docker compose -f docker-compose.yml -f test/compose/writable.yml up -d --build
+#
+# Why it takes an overlay and not a flag: `app` runs `read_only: true`, and a
+# write is a temporary file renamed over the original — so it is the *directory*
+# that must be writable, not just the file. A file bind-mounted on its own cannot
+# be renamed over either. So the config moves into a named volume of its own,
+# /app/config, and SIMMER_CONFIG points there.
+#
+# `config-init` seeds that volume once, from the image's simmer.yaml with
+# `admin.config_writable: true` added, and gives it to UID 1000. It never
+# overwrites: after the first start the file is whatever the API last wrote, and
+# `docker volume rm simmer_config` is how to go back to the image's. The
+# volume holds ${VAR} references and nothing else secret, because PUT and PATCH
+# refuse a literal (D-119).
+
+services:
+  config-init:
+    build:
+      context: .
+      target: runtime
+    user: "0"
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        if [ ! -f /config/simmer.yaml ]; then
+          sed '/^  auth_token:/a\  config_writable: true' /app/simmer.yaml > /config/simmer.yaml
+        fi
+        chown -R 1000:1000 /config
+    volumes:
+      - config:/config
+
+  app:
+    depends_on:
+      config-init:
+        condition: service_completed_successfully
+    environment:
+      SIMMER_CONFIG: "/app/config/simmer.yaml"
+    volumes:
+      - config:/app/config
+
+volumes:
+  config:

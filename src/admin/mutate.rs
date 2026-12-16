@@ -29,6 +29,8 @@
 
 use axum::extract::{FromRequest, Path, Request, State};
 use axum::Json;
+
+use super::config_api::Comment;
 use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -105,18 +107,20 @@ pub async fn pause(
     State(state): State<AdminState>,
     Path((ramp, name)): Path<(String, String)>,
     actor: Actor,
+    comment: Comment,
     MaybeJson(_): MaybeJson<NoBody>,
 ) -> Result<Json<MutationResponse>, ApiError> {
-    set_paused(state, ramp, name, actor, true).await
+    set_paused(state, ramp, name, actor, comment, true).await
 }
 
 pub async fn resume(
     State(state): State<AdminState>,
     Path((ramp, name)): Path<(String, String)>,
     actor: Actor,
+    comment: Comment,
     MaybeJson(_): MaybeJson<NoBody>,
 ) -> Result<Json<MutationResponse>, ApiError> {
-    set_paused(state, ramp, name, actor, false).await
+    set_paused(state, ramp, name, actor, comment, false).await
 }
 
 async fn set_paused(
@@ -124,6 +128,7 @@ async fn set_paused(
     ramp_name: String,
     name: String,
     actor: Actor,
+    comment: Comment,
     paused: bool,
 ) -> Result<Json<MutationResponse>, ApiError> {
     let action = if paused { "pause" } else { "resume" };
@@ -158,6 +163,7 @@ async fn set_paused(
         &name,
         json!({ "paused": paused, "previous": previous }),
         &warnings,
+        &comment,
     );
 
     Ok(Json(MutationResponse {
@@ -197,6 +203,7 @@ pub async fn graduate(
     State(state): State<AdminState>,
     Path((ramp_name, name)): Path<(String, String)>,
     actor: Actor,
+    comment: Comment,
     MaybeJson(body): MaybeJson<GraduateBody>,
 ) -> Result<Json<MutationResponse>, ApiError> {
     let ramp = known_ramp(&state, &ramp_name, "graduate")?;
@@ -241,6 +248,7 @@ pub async fn graduate(
         &name,
         json!({ "graduated": body.graduated, "previous": previous }),
         &warnings,
+        &comment,
     );
 
     Ok(Json(MutationResponse {
@@ -289,6 +297,7 @@ pub async fn allowance(
     State(state): State<AdminState>,
     Path((ramp_name, name)): Path<(String, String)>,
     actor: Actor,
+    comment: Comment,
     Json(body): Json<AllowanceBody>,
 ) -> Result<Json<MutationResponse>, ApiError> {
     let ramp = known_ramp(&state, &ramp_name, "allowance")?;
@@ -359,6 +368,7 @@ pub async fn allowance(
             "previous": previous,
         }),
         &warnings,
+        &comment,
     );
 
     Ok(Json(MutationResponse {
@@ -402,6 +412,7 @@ pub struct ResetBody {
 pub async fn reset(
     State(state): State<AdminState>,
     actor: Actor,
+    comment: Comment,
     Json(body): Json<ResetBody>,
 ) -> Result<Json<MutationResponse>, ApiError> {
     let ramp = known_ramp(&state, &body.ramp, "reset")?;
@@ -464,6 +475,7 @@ pub async fn reset(
             "reserved_after": outcome.reserved_after,
         }),
         &warnings,
+        &comment,
     );
 
     Ok(Json(MutationResponse {
@@ -506,15 +518,23 @@ pub async fn exhaustion_warnings(
     state: &AdminState,
     ramp: &Ramp,
 ) -> Result<Vec<String>, QuotaError> {
+    exhaustion_for(state.store().as_ref(), ramp).await
+}
+
+/// [`exhaustion_warnings`] for any ramp against any store — D-119 asks it of a
+/// *candidate* configuration's ramps, before anything is written.
+pub async fn exhaustion_for(
+    store: &dyn crate::quota::QuotaStore,
+    ramp: &Ramp,
+) -> Result<Vec<String>, QuotaError> {
     // D-057 within one ramp (D-099): a ramp's routes can only empty its own
     // chains, so only its own chains are checked.
     let now = Utc::now();
-    let states = state.store().route_states(&ramp.name).await?;
-    let usage = state
-        .store()
+    let states = store.route_states(&ramp.name).await?;
+    let usage = store
         .usage_many(&ramp.name, &super::keys_for(ramp, now))
         .await?;
-    let advance = super::advance_rows_for(state.store().as_ref(), ramp, None, now).await?;
+    let advance = super::advance_rows_for(store, ramp, None, now).await?;
 
     let mut out = Vec::new();
 
@@ -611,6 +631,7 @@ fn audit(
     route: &str,
     detail: serde_json::Value,
     warnings: &[String],
+    comment: &Comment,
 ) {
     metrics::admin_mutation(action, "applied");
 
@@ -620,6 +641,7 @@ fn audit(
         ramp = %ramp,
         route = %route,
         detail = %detail,
+        comment = comment.as_str(),
         "admin mutation applied"
     );
 

@@ -139,6 +139,7 @@ fn state_with(pool: PgPool, extra: &str) -> AdminState {
         metrics: Some(handle()),
         sessions: None,
         db: None,
+        reload: None,
     }
 }
 
@@ -368,6 +369,7 @@ async fn a_route_that_has_not_started_reports_a_ceiling_of_zero_not_infinity(poo
         metrics: Some(handle()),
         sessions: None,
         db: None,
+        reload: None,
     };
 
     let (_, body) = scrape(&state).await;

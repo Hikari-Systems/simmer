@@ -47,16 +47,21 @@ multiple-versions = "allow"
 [advisories]
 version = 2
 yanked = "deny"
+# RUSTSEC-2026-0543: `chrono` is unmaintained (no vulnerability; jiff and time are the
+# suggested replacements). It is everywhere here: every timestamp is
+# `DateTime<Utc>` (the house storage pattern), and `sqlx` itself depends on it
+# through its `chrono` feature. Replacing it is a migration across the crate and
+# its storage layer, not a lockfile bump, so it is ignored until that is done
+# deliberately. Revisit if an actual vulnerability is published against it.
+#
 # RUSTSEC-2024-0449: `unsafe-libyaml` is unmaintained, and it is how `serde_yaml_ng`
 # parses the config (DECISIONS.md D-004). Not a vulnerability: the config is a
-# trusted, operator-supplied file read once at startup, never message data.
+# trusted, operator-supplied file, never message data. Since D-119 it is read at
+# startup and on each reload, and a PUT/PATCH body is parsed too — but only from
+# a caller holding an admin bearer token, who could already pause every route.
 # Moving to a maintained parser (saphyr / serde-saphyr) is a change to how every
 # config key deserialises, so it is a decision of its own. Revisit then, or on a
 # real advisory against the crate.
-# RUSTSEC-2026-0543: `chrono` is unmaintained (all versions; no known vulnerability).
-# simmer uses it directly for its timestamps and through sqlx's `chrono` feature, so
-# moving to `jiff` or `time` is a change to every timestamp type and to the sqlx
-# feature set: a decision of its own. Revisit then, or on a real advisory against it.
 ignore = [
     { id = "RUSTSEC-2024-0449", reason = "unmaintained, not vulnerable; the config parser only reads the operator's own file at startup (D-004)" },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, not vulnerable; replacing it (jiff/time) touches every timestamp and sqlx's chrono feature" },

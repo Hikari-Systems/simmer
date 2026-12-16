@@ -5,7 +5,10 @@
 # validated at startup (§4.2) and the process refuses to start on any violation,
 # reporting all of them at once.
 #
-# There is no hot reload (§2.2): changes require a restart.
+# A change takes effect on a reload (D-119): POST /reload on the admin port, or
+# SIGHUP. Simmer validates the file, drains, and starts again from it in the same
+# process. logging, telemetry, admin.metrics and the values of ${VAR}s still
+# need a restart.
 #
 # This file is the local-development configuration. See .env.example for the
 # variables it expects.

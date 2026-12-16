@@ -108,7 +108,14 @@ Simmer is **not an MTA**. It does not own messages.
   What actually constrains running two is narrower and is stated in §2.3. *(Amended — the
   original wording described an ownership model the implementation does not have. See
   `DECISIONS.md` D-061 and `docs/MULTI_INSTANCE.md`.)*
-- **No hot config reload.** Configuration changes require a restart.
+- **No hot config reload.** A configuration change takes effect through a *reload*: §10.4's
+  drain of every listener, the admin port included, followed by a fresh start from the
+  configuration file, in the same process. Nothing is swapped under a transaction in flight,
+  so one transaction always runs under one configuration (§1.1). `logging`, `telemetry` and
+  `admin.metrics` are fixed for the life of the process, and a `${VAR}` reference resolves
+  against the process environment, which a reload keeps: changing any of these, or rotating a
+  secret, is still a restart. *(Amended 2026-12-15 — was "Configuration changes require a
+  restart." See `DECISIONS.md` D-119.)*
 
 ### 2.3 Deployment assumption
 
@@ -125,7 +132,7 @@ address in `allowed_cidrs`, and the §5.3 sender ACL does not apply to such a se
 segment where that is too much trust, set `auth: required` on every listener. *(Amended — was
 "The listener is plaintext and accepts plaintext AUTH". See `DECISIONS.md` D-070, D-071.)*
 
-**Two operational constraints on running more than one instance**, which §2.2 defers to here.
+**Three operational constraints on running more than one instance**, which §2.2 defers to here.
 Neither is fixed by a lock, and neither is a quota-overshoot window:
 
 1. **Config skew during a rolling deploy.** `quota_usage.allowance` is authoritative once
@@ -143,6 +150,10 @@ Neither is fixed by a lock, and neither is a quota-overshoot window:
    reputation-shaping heuristic rather than an accounting invariant, and the bound already
    holds *within* one instance — a second instance widens the window rather than introducing
    it.
+3. **Each instance reloads its own file.** §9.7's reload acts on one process. Keeping several
+   instances' files the same is the job of whatever writes them; `GET /config` reports the
+   file's hash and the hash it was loaded from, so skew is visible. Item 1 applies to a reload
+   exactly as to a rolling deploy. *(Added. See `DECISIONS.md` D-119.)*
 
 *(Added — see `docs/MULTI_INSTANCE.md`, which measures both.)*
 
@@ -380,10 +391,11 @@ database:
   connect_timeout: 5s
   fail_closed: true                    # DB unavailable => 451 everything
 
-admin:
+admin:                                 # optional; no listen => no admin port (§9)
   listen: "127.0.0.1:8080"
   auth_token: "${SIMMER_ADMIN_TOKEN}"
   metrics: true                        # default false; or { enabled, idle_timeout } (§9.1)
+  config_writable: false               # default false; may §9.7 rewrite this file
 
 logging:
   level: info
@@ -591,7 +603,7 @@ entry of `ramps`, and a configuration that still carries any of them at the top 
 with a pointer to the new shape. `default_ramp`, a listener's `ramp` and
 `header_overrides_affinity`, and `grants.ramps` are new. See `DECISIONS.md` D-099.)*
 
-### 4.2 Startup validation
+### 4.2 Validation
 
 The process must refuse to start if any of the following hold. Report **all** violations,
 not just the first.
@@ -699,6 +711,18 @@ this inverts: plaintext AUTH is now refused unless allowed. The rest are new. Se
   - `recipients` is `hashed` and `recipient_hash_key` is absent or shorter than 16 bytes; or
     `recipient_hash_key` is set and `recipients` is not `hashed`; or `recipients` is not `none`
     and `traces` is `false`. *(Added. See `DECISIONS.md` D-114.)*
+- `admin.listen` is set and no admin credential is configured. *(Was unconditional. See
+  `DECISIONS.md` D-120.)*
+- `admin.auth_token`, `admin.tokens`, `admin.metrics` enabled, or `admin.config_writable` is
+  set without `admin.listen`: there is no admin port for it to apply to. *(Added. See
+  `DECISIONS.md` D-120.)*
+
+A reload (§9.7) runs the same validation on the file **before** anything drains. A file that
+fails it is refused with every violation, and the running configuration carries on
+untouched. A configuration that validates but cannot start (a port in use, the database
+unreachable) is replaced by the previous one, which is started again. A likely secret
+(§9.7) holding a literal rather than a `${VAR}` reference is a warning here, not a
+violation. *(Added. See `DECISIONS.md` D-119.)*
 
 **Note on `envelope_from`, added after implementation.** The example in §4.1 originally read
 `bounce+{{original.envelope_from.local}}@newbrand.com`. That is a *relative transformation* —
@@ -1460,6 +1484,10 @@ README.
 
 ## 9. Control plane
 
+The control plane is served on the admin port, which exists only when `admin.listen` is set.
+Without it there is no metrics endpoint, no read or write API, no dry run and no configuration
+API, and a reload is `SIGHUP` only. *(Added. See `DECISIONS.md` D-120.)*
+
 ### 9.1 Metrics
 
 Prometheus exposition on the admin listener, **when `admin.metrics` enables it**. It is off by
@@ -1539,6 +1567,8 @@ See `DECISIONS.md` D-099.)*
   `route` is `-`). A message that refers to no ID counts nothing
 - `simmer_mx_lookups_total{result}` — result: `ok`, `cached`, `error`, `timeout` (§3.2 step
   2). `error` and `timeout` each put a recipient in the catch-all
+- `simmer_config_generation` (gauge) and `simmer_config_reloads_total{outcome,changed}`
+  (counter). *(Added. See `DECISIONS.md` D-121.)*
 
 *(The four `simmer_link_proxy_*` metrics are added. See `DECISIONS.md` D-083.
 `simmer_header_rewrite_skipped_total` is added; see D-089. `simmer_thread_affinity_total` is
@@ -1600,6 +1630,9 @@ identifier.
 
 Every mutation acts within one ramp, and the chains it reports emptied are that ramp's.
 *(Amended — the paths gained `/ramps/{ramp}`. See `DECISIONS.md` D-099.)*
+
+The configuration itself is read and changed through §9.7. *(Added. See `DECISIONS.md`
+D-119.)*
 
 ### 9.4 Dry run
 
@@ -1718,6 +1751,44 @@ The resource is `service.name`, `service.version`, a per-process `service.instan
 `simmer.backend` and `telemetry.resource`, and the YAML is its only source: `OTEL_SERVICE_NAME`
 and `OTEL_RESOURCE_ATTRIBUTES` are not read. *(Added. See `DECISIONS.md` D-111.)*
 
+Every configuration load and every reload is a log record with an `event` attribute,
+`simmer.config.loaded` or `simmer.config.reload`, naming the configuration by its file's
+sha256 and saying whether it changed. Never the configuration itself. *(Added. See
+`DECISIONS.md` D-121.)*
+
+### 9.7 Configuration API
+
+On the admin port, behind the bearer token of §9.3, with every request logged at `INFO`
+with the acting token's identifier.
+
+- `GET /config` — the configuration file as written, `${VAR}` references unresolved. Its
+  sha256 is the `ETag`. `?format=json` adds the hash the running configuration was loaded
+  from, the reload generation, and the last reload's requester, outcome (`applied`,
+  `rejected`, `failed_rolled_back`), violations or error, and drain time.
+- `POST /reload` — validate the file (§4.2) and answer `422` with every violation, or
+  `202`, then reload: every listener, this one included, closes once the `202` has been
+  written, the process drains as §10.4 describes, and starts again from the file. `SIGHUP`
+  does the same. One reload at a time; a second is `409`.
+- `POST /config/validate` — what a candidate file, or a set of operations on the current
+  one, would do: violations, a diff, and warnings. Writes nothing.
+- `PUT /config`, `PATCH /config`, `POST /config/restore-previous` — only with
+  `admin.config_writable`. Each requires `If-Match` with the file's current hash (`428`
+  without it, `412` if stale), is refused `422` if the result would fail §4.2, writes the
+  file atomically keeping the previous version, and reloads. `PATCH` takes `set`, `remove`
+  and `append` operations addressed by JSON Pointer, with `key=value` selecting a list entry
+  by name; it re-serialises the file and does not keep its comments.
+
+**Secrets are references, and the API never returns one.** A likely secret — a password,
+token, key or hash, `database.url`, a `telemetry.headers` value — must be exactly one
+`${VAR}` reference. `GET /config` on a file holding a literal answers `409` naming the
+fields and returns no configuration; a write of one is `400`; and no diff is returned when
+either side holds one.
+
+Warnings never block a write: a schedule change that waits for the day boundary (D-026), a
+chain the change would leave with no eligible route (§10.3), a ramp, route or ramp group
+added or removed (state is kept by name, so a rename starts its ramp again), the admin port
+moving, and a section that needs a process restart. *(Added. See `DECISIONS.md` D-119.)*
+
 ---
 
 ## 10. Failure semantics
@@ -1793,7 +1864,7 @@ retry, and delay the bounce it was always going to get. Unlike `exhausted_chain_
 **not configurable** — there is no deployment for which turning a refusal of this shape into a
 retry loop is the better answer. *(Added. See `DECISIONS.md` D-095.)*
 
-### 10.4 Shutdown
+### 10.4 Shutdown and reload
 
 On `SIGTERM`: stop accepting connections, allow in-flight sessions to complete up to a grace
 period (default 30s), release any reservations still outstanding, drain pools, exit. Sessions
@@ -1802,6 +1873,11 @@ exceeding the grace period receive `421` and are closed.
 The link proxy (§5.7) stops accepting at the same moment, and its in-flight requests share the
 same grace period. Idle keep-alive connections close at once. Requests still running when the
 grace period ends are cut. *(Added. See `DECISIONS.md` D-083.)*
+
+A reload (§9.7) runs the same sequence, from "stop accepting" to "drain pools", on every
+listener including the admin port, and then starts again from the configuration file instead
+of exiting. While it runs, every port refuses connections: an SMTP client sees a transient
+failure and retries. *(Added. See `DECISIONS.md` D-119.)*
 
 ---
 
@@ -1867,8 +1943,14 @@ Multi-stage build: a Rust builder, then `debian:bookworm-slim` with only the com
 CA certificates, and a non-root user. A `docker-compose.yml` brings up Simmer plus Postgres for
 local use. Configuration is mounted; secrets arrive via environment.
 
-Health check hits `/health`. The container must not `EXPOSE` port 25 to a host interface by
-default.
+The container's health check reads a heartbeat file the process writes every five seconds,
+and passes while it is fresh and the process is not stuck starting or reloading. It needs no
+port, so it works without an admin port and stays healthy through a reload. It does not
+check the database: a restart does not fix a database outage. *(Amended 2026-12-15 — was
+"Health check hits `/health`", which the image had not done since phase 1: it called
+`/healthcheck`, liveness only. See `DECISIONS.md` D-120.)*
+
+The container must not `EXPOSE` port 25 to a host interface by default.
 
 ### 12.3 Testing
 
@@ -1916,6 +1998,8 @@ Each phase should end in a working, testable artefact.
     adoption, the control plane per ramp, then selection by listener and header.
     *(Added. See `DECISIONS.md` D-099.)*
 14. The optional OTLP telemetry export (§9.6). *(Added. See `DECISIONS.md` D-111.)*
+15. The configuration API and in-process reload (§9.7); the admin port made optional, and the
+    heartbeat health check (§12.2). *(Added. See `DECISIONS.md` D-119, D-120.)*
 
 ---
 

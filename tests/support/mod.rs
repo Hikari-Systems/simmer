@@ -8,6 +8,8 @@
 
 #![allow(dead_code)] // each integration test file uses a different subset
 
+pub mod lifecycle;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;

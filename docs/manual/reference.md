@@ -10,7 +10,7 @@ must be present; the rest show their default. Durations are written `30s`, `5m`,
 |---|---|---|---|
 | `server` | map | required | [04](04-server.md) |
 | `database` | map | required | [05](05-database.md) |
-| `admin` | map | required | [12](12-admin-api.md) |
+| `admin` | map | none: no admin port | [12](12-admin-api.md) |
 | `logging` | map | `{level: info, format: json}` | [11](11-observability.md#logs) |
 | `telemetry` | map | off | [11](11-observability.md#opentelemetry) |
 | `link_proxy` | map | off | [10](10-link-proxy.md) |
@@ -61,14 +61,15 @@ must be present; the rest show their default. Durations are written `30s`, `5m`,
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `listen` | `host:port` | required | |
-| `auth_token` | string | none | This or `tokens` is required |
+| `listen` | `host:port` | none: no admin port | Every other `admin` key needs it (D-120) |
+| `auth_token` | string | none | With `listen`, this or `tokens` is required |
 | `tokens` | list | none | |
 | `tokens[].name` | string | required | Unique |
 | `tokens[].token` | string | required | Unique |
 | `metrics` | bool, or `{enabled, idle_timeout}` | off | |
 | `metrics.enabled` | bool | required in the map form | |
 | `metrics.idle_timeout` | duration | `24h` | At least `1m` |
+| `config_writable` | bool | `false` | Lets `PUT`/`PATCH /config` change the file (D-119) |
 
 ## `logging`
 

@@ -132,6 +132,10 @@ plus:
   checks running. Each uses about 19 MiB while it runs; stuck at the maximum
   means logins are queueing.
 - `simmer_tasks_alive`: growth with a steady number of connections is a leak.
+- `simmer_config_generation`: 1 at startup, one more per reload. And
+  `simmer_config_reloads_total{outcome,changed}`: `outcome` is `applied`,
+  `rejected` or `failed_rolled_back`; `changed` says whether the configuration
+  file's hash differs from the one running before.
 
 The link proxy's metrics are in [The link proxy](10-link-proxy.md#metrics) and
 the capture's in [Capture and replay](13-capture.md).
@@ -211,6 +215,25 @@ that refuses delta sums; Simmer then keeps every series it has seen, up to 2,000
 per metric.
 
 **Logs**: every log record, carrying the trace and span it was written in.
+
+**Which configuration is running.** Two log records carry an `event` attribute
+for this. They name the configuration file by its sha256 and never include its
+contents:
+
+| `event` | When | Attributes |
+|---|---|---|
+| `simmer.config.loaded` | At startup, and each time a configuration starts after a reload | `config.source` (`startup`, `reload` or `rollback`), `config.generation`, `config.sha256`, `config.path`; after startup also `config.previous_sha256` and `config.changed` |
+| `simmer.config.reload` | Each reload request, once it has an outcome | `config.reload.outcome`, `config.reload.requested_by` (the admin token's name, or `SIGHUP`), `config.generation`, `config.sha256` (what is running now), `config.previous_sha256`, `config.changed`; for `applied`, `config.reload.drain_ms`; for `failed_rolled_back`, `config.reload.error`; for `rejected`, `config.candidate_sha256` and `config.reload.violations` (a count) |
+
+Each is also a short span of the same name with the same attributes, so a trace
+backend that stores no logs, such as Jaeger, shows every load and reload. Search
+for `config.changed=true`.
+
+`config.changed` compares the file's hash with the one before it. Reloading an
+unchanged file, a refused reload and a rollback all say `false`. The hash is
+over the file as written, `${VAR}` references and all. A reload cannot change
+a variable's value, so the hash identifies the whole configuration. Compare it
+with `GET /config`'s `ETag` or with `sha256sum simmer.yaml`.
 
 The same privacy rules as the logs apply: no bodies, no link proxy query strings,
 and no recipient addresses, unless you opt in below.
